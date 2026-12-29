@@ -14,16 +14,7 @@ void mockUPDIDrive(bool low);
 void mockUPDIBeginTiming();
 void mockUPDIEndTiming();
 void mockUPDIServiceInterrupt();
-enum {
-    SMO_UPDI_HV_ADAPTER=1, SMO_UPDI_HV_OFF=2, SMO_UPDI_HV_READY=4,
-    SMO_UPDI_HV_DONE=8, SMO_UPDI_HV_SAFE=16, SMO_UPDI_HV_FAULT=32,
-};
 uint32_t mockUPDIHVMicros();
-uint8_t mockUPDIHVStatus();
-bool mockUPDIHVPower(bool on);
-bool mockUPDIHVTrigger();
-bool mockUPDIHVConnectData();
-void mockUPDIHVAbort();
 #define B00100000 0b00100000
 #define B01100000 0b01100000
 #define B01101000 0b01101000
@@ -93,6 +84,7 @@ inline unsigned mockGPIO=0;
 inline bool mockPinTraceEnabled=false;
 inline std::vector<std::pair<int,int>> mockPinWrites;
 inline int mockADC=-1;
+inline std::function<int(int)> mockAnalogReadHook;
 inline uint32_t mockMicroseconds=0;
 inline std::function<void(int,int)> mockPinWriteHook;
 inline uint32_t millis() { uint32_t now=mockTime; mockTime+=mockTick; return now; }
@@ -112,7 +104,10 @@ inline void analogWrite(int pin, int value) {
     if(mockPinTraceEnabled) mockPinWrites.emplace_back(pin,value);
 }
 inline int digitalRead(int pin) { return mockDigitalReadHook ? mockDigitalReadHook(pin) : mockPins.at(pin); }
-inline int analogRead(int) { return mockADC >= 0 ? mockADC : (mockPins[13] ? 820 : 0); }
+inline int analogRead(int pin) {
+    if(mockAnalogReadHook) return mockAnalogReadHook(pin);
+    return mockADC >= 0 ? mockADC : (mockPins[13] ? 820 : 0);
+}
 inline void noInterrupts() {}
 inline void interrupts() {}
 struct SerialMock {

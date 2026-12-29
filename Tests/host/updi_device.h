@@ -19,13 +19,11 @@ public:
     void EndTiming();
     void ServiceInterrupt();
     void StartInterruptTraffic(unsigned phase);
-    uint8_t HVStatus();
-    bool HVPower(bool on);
-    bool HVTrigger();
-    bool HVConnectData();
-    void HVAbort();
+    void HVPower(bool enabled);
+    void HVPump(bool enabled);
+    void HVSelect(bool hv);
+    void HVClamp(bool clamped);
     void AdvanceHV(unsigned us);
-    void CheckHVIsolation() const;
 
     std::array<uint8_t, 65536> memory;
     unsigned erases = 0, writes = 0, breaks = 0, frames = 0;
@@ -37,11 +35,12 @@ public:
     int skewPercent = 0;
     unsigned responseIdleBits = 2, interByteIdleBits = 0;
     bool timing = false, stalledClock = false;
-    bool hvPresent = false, hvArmed = true, hvExternalPower = false, hvBadPOR = false;
-    bool hvRailReady = true, hvWrongSocket = false, hvUnsafeLine = false, hvMissingAck = false;
-    bool hvFault = false;
-    bool hvPowered = false, hvConnected = false, hvData = false, hvWakeStuck = false;
-    unsigned hvPulses = 0, hvHandshakes = 0, hvStart = 0, hvEnd = 0, hvDataAt = 0;
+    bool hvPresent = false, hvExternalPower = false, hvBadPOR = false, hvRailReady = true;
+    bool hvUnsafeLine = false, hvWakeStuck = false;
+    bool hvPowered = false, hvRouted = false, hvPumpOn = false, hvPulseHigh = false;
+    unsigned hvVtgRiseUs = 0, hvPulseEdges = 0, hvPulses = 0, hvHandshakes = 0;
+    uint32_t hvStart = 0, hvEnd = 0, hvWakeAt = 0, hvPowerAt = 0;
+    uint32_t hvSwitchedAt = 0;
     char nvmVersion = '0';
 
 private:
@@ -52,7 +51,7 @@ private:
     void ApplyNvm(uint8_t command);
     void ClearTraffic();
     void Advance(unsigned ticks);
-    void EndHVPulse(uint32_t time);
+    int HVVoltage() const;
 
     struct Wave { unsigned start; uint16_t bits; };
     std::deque<Wave> rx;
@@ -68,7 +67,9 @@ private:
     bool txLow = false, reset = false, active = false;
     bool synced = false, targetAck = true;
     bool hvAdapterSelected = false, hvWaking = false, hvHandshakeLow = false;
-    uint32_t hvPowerAt = 0, hvOffAt = 0, hvWakeAt = 0, hvLowAt = 0;
+    bool hvPulseAccepted = false, hvOffBeforePower = false;
+    bool hvClamped = true, hvReleasedInSelection = false;
+    uint32_t hvOffAt = 0, hvLowAt = 0, hvPumpAt = 0;
 };
 
 #endif

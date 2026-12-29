@@ -1,170 +1,98 @@
 # UPDI HV pro HVprog2 s ATmega32
 
-Etapa A6 zahrnuje návrh samostatného adaptéru a digitální model.
-Profil `scratchmonkey_hvupdi` v A6 přijímá definici `t1616` se
-signaturou `1E 94 21`. Ostatní typy vyžadují vlastní posouzení
-vývodů, času a amplitudy. ATmega4809 má vyhrazený UPDI pin. U AVR DD
-se případná aktivace přivádí na jiný pin a s jinou amplitudou.
-[Varianty aktivace UPDI](https://onlinedocs.microchip.com/oxy/GUID-8D61C0B9-A97F-4F4D-99F8-1D7424264C2A-en-US-1/GUID-B29416BA-442A-461F-A90F-542C149DC9CC.html)
+Adaptér používá 12 V z PROGRST na HVprog2 a řízené napájení cíle
+z VTG. Jeden přepínací kontakt vede na UPDI buď data PB0, nebo
+impulz z PROGRST. PC1 ovládá cívku. [Schéma v KiCadu](UPDI_HV_PROGRST.kicad_sch)
 
-## Omezení původní desky
+## Propojení
 
-Na schématu HVprog2 rev. 1.4 vede MAX662A přes R9, 1 kΩ, na
-PROGRST (HV_PROG.18). Vypnutý MAX662A má mezi VOUT a VCC vnitřní
-cestu. T1 může PROGRST stáhnout k zemi a C8 za vypnutí uchovává
-náboj. MAX662A specifikuje rozsah výstupu 11,4–12,6 V. ATtiny1616
-specifikuje mezní rozsah prahu 11,5–12,5 V a absolutní maximum
-RESET 13 V. PROGRST proto zůstává mimo tento adaptér. Adaptér
-používá svůj regulovaný HV zdroj s omezením proudu a ověřuje
-napětí přímo na cílovém pinu. [Schéma HVprog2](HVprog2.jpg) · [MAX662A](https://www.analog.com/media/en/technical-documentation/data-sheets/MAX662A.pdf) · [ATtiny1616, §33.3.2.2, §37.2 a §37.8](https://ww1.microchip.com/downloads/aemDocuments/documents/MCU08/ProductDocuments/DataSheets/40001893B.pdf)
-
-## Návrh adaptéru
-
-Diagram je funkční schéma pro návrh a měření prototypu. Značka
-`S–D/D–S` znamená dva spínače v sérii s chráněnými vývody S
-obrácenými ven. Jejich společný uzel D–D má slabý vybíjecí odpor
-k zemi. Signály měření jdou přes samostatné děliče a komparátory.
-
-```text
-  omezený a měřený HV zdroj -- RH -- S–D/D–S -------+-- TP_UPDI -- RESET/UPDI
-                     komparátor HV       ↑         |
-  ruční ARM + POR + HV_REQ -> T1/T2 a blokování     |
-                                                  +- S–D/D–S -- 220 Ω -- PB0
-                                                  |                     |
-                                                  |             4k7 k 5 V logiky
-                                                  |
-                měřený sink 4,7 V <-- 10 kΩ -- S–D/D–S
-
-  5 V adaptéru -- spínač napájení s blokováním zpětného toku -- VDD cíle
-                                                       |
-                                         měření VDD a vybíjení na GND
-```
-
-Jako kandidát pro všechny tři větve vychází ADG5412F s ověřenými
-pomocnými napájeními ±15 V. Po výpadku pomocných napájení jsou
-zdrojové vývody S chráněné až do ±55 V za podmínek datasheetu.
-Párování S směrem k oběma vnějším uzlům je podstatné, protože
-nechráněné vývody D nemají stejnou odolnost. Před schválením
-je nutné změřit svod, kapacitu, přechodové jevy při výpadku
-jedné napájecí větve a napětí na PB0. Pomocné napájení spínačů
-se nepoužívá k napájení cíle ani k přímému buzení UPDI.
-[ADG5412F, ochrana S a sekvence napájení](https://www.analog.com/media/en/technical-documentation/data-sheets/ADG5412F_5413F.pdf)
-
-### Napájení a hodnoty pro vyhodnocení prototypu
-
-- Oddělený HV zdroj s kandidátním rozsahem 12,70–12,80 V pod
-  ověřenou zátěží, aktivním proudovým limitem nejvýše 5 mA a
-  RH 330 Ω. Při celkovém sériovém odporu 374 Ω a zátěži
-  0,4 mA je odhadovaný pokles 0,15 V. Tato zátěž je návrhový
-  předpoklad včetně měření a svodu. Nutnou podmínkou je skutečný
-  impulz na TP v navrženém pásmu 12,55–12,90 V, včetně ověření
-  překmitu pod 13 V. Při chybě komparátorů nebo překročení limitu
-  adaptérová logika vybaví obě sériová rozpojení. Rozsah
-  přechodů se musí doložit na zátěži, dříve než dostane adaptér cíl.
-- Odpor 10 kΩ omezuje vybíjení do místního sinku 4,7 V s ověřenou
-  schopností proud přijmout. Sink je oddělený od VDD cíle. Při
-  návrhové kapacitě 200 pF je časová konstanta přibližně 2 µs.
-  Komparátor ověří návrat pod VDD cíle + 0,1 V před povolením
-  datové větve. Vybíjecí větev se před připojením PB0 rozpojí.
-- Datový pull-up 4,7 kΩ je na 5V straně PB0. Úbytek přes
-  sériových 220 Ω a spínače, schopnost cíle stáhnout úroveň a RC
-  kabelu vyžadují měření při 38 400 baud. Rozsah 3,3 V a externě
-  napájené cíle nejsou součástí tohoto návrhu.
-- VDD cíle se spíná jen z řízeného 5V zdroje, s odporem 1 kΩ
-  připojeným k zemi pouze v režimu vybíjení. Kandidátní TPS22953
-  má blokování zpětného proudu ve vypnutém stavu. Jeho PG se
-  doplní o měření VDD blízko patice. Pro `OFF` musí komparátor
-  potvrdit pokles VDD pod 0,5 V. Pro `READY` se vyžaduje stabilní
-  VDD v návrhovém rozsahu 4,85–5,15 V a doložené uvolnění POR.
-  Klesne-li VDD nebo se objeví externí napájení, sekvence se ruší.
-  [TPS22953, napájení a zpětný proud](https://www.ti.com/lit/ds/symlink/tps22953.pdf) · [ATtiny1616, charakteristiky POR](https://ww1.microchip.com/downloads/aemDocuments/documents/MCU08/ProductDocuments/DataSheets/40001893B.pdf)
-
-### Propojení a vlastní omezení adaptéru
-
-| HV_PROG | Signál | Směr vzhledem k ATmega32 |
+| Konektor | Signál HVprog2 rev. 1.4 | Připojení adaptéru |
 |---|---|---|
-| 1 PB0 | DATA přes bezpečně připojenou datovou větev | obousměrný open-drain |
-| 9 PC0 | POWER_REQ | výstup, pull-down drží VDD cíle vypnuté |
-| 10 PC1 | HV_REQ | výstup, stoupající hrana a pull-down |
-| 11 PC2 | DATA_REQ | výstup, pull-down drží spínač vypnutý |
-| 12 PC3 | ADAPTER, přítomnost zámku správné patice | vstup |
-| 13 PC4 | OFF, VDD prokazatelně vybité | vstup |
-| 14 PC5 | READY, splněné podmínky před impulzem | vstup |
-| 15 PC6 | DONE, potvrzený ukončený impulz na TP | vstup |
-| 16 PC7 | SAFE, otevřená HV větev a ověřená úroveň TP | vstup |
-| 2 PB1 | FAULT | vstup |
-| 20 | GND | společná referenční zem |
+| HV_PROG.1 | DATA0/SDI, PB0, MightyCore D0, DIP 1 | Datová větev s R1 1 kΩ na klidový kontakt K1 (NC). D2 1N5817 má anodu na PB0 a katodu na +5 V programátoru. |
+| HV_PROG.10 | CTRL1, PC1, MightyCore D17, DIP 23 | Výběr větve. HIGH přes R3 a Q1 sepne K1. R4 drží Q1 vypnutý při uvolněném PC1. |
+| HV_PROG.18 | PROGRST, výstup MAX662A přes R9 | Anoda D1 BAT46GW. Katoda vede na pracovní kontakt K1 (NO). |
+| HV_PROG.19 | VTG, výstup TC7SZ125F řízený PD5/OC1A, MightyCore D13, DIP 19 | VDD cíle. PA7/ADC7 sleduje VTG přes dělič R6/R7. |
+| HV_PROG.20 | GND | Společná zem. |
+| ISP.2 | Trvalá větev +5 V programátoru | Napájení cívky K1 a svorky D2. |
 
-Napájení adaptéru je z vlastního konektoru. PROGRST a VTG se
-na konektor adaptéru nevyvádějí. Stavové výstupy mají
-oddělovací stupně s otevřeným kolektorem nebo drainem a pull-upy
-k napájení ATmega32. Ztráta napájení signalizuje neplatný stav.
-Při resetu musí mít POWER_REQ, HV_REQ a DATA_REQ pasivně úroveň
-LOW. Na skutečné desce je nutné ověřit vyřazení JTAG na PC2–PC5
-a chování pinů při přechodu napájení. Sdílený konektor je vyhrazený
-pro tento adaptér během jeho ručního odjištění.
+Společný kontakt K1 vede na UPDI cíle. R2 220 kΩ pomáhá vybít
+tento uzel po skončení impulzu. Při vypnuté cívce ho K1 spojí
+s PB0 přes R1. Při sepnutí rozpojí datovou větev dříve, než
+spojí větev PROGRST. Pro prototyp je zakreslené 5V jazýčkové
+relé Standex DIP05-1C90-51L s cívkou přibližně 25 mA,
+spínané tranzistorem AO3400A. D3 1N4148 omezuje špičku
+při vypnutí cívky. Spínání a návrat kontaktu se ověřují
+s osazenou D3.
+[Standex DIP Reed Relays](https://standexelectronics.com/wp-content/uploads/datasheet_reed_relay_DIP.pdf)
 
-Sekvenční logika má prioritu nad GPIO a pracuje s ručním
-jednorázovým odjištěním, správnou paticí a hranou HV_REQ.
-Před hranou čeká na vybití cíle, kontrolovaný náběh VDD, uvolnění
-POR a vypnutou datovou i vybíjecí větev. Hrana se přijímá jen
-v návaznosti na čerstvý POR. Kandidátní horní mez od startu
-náběhu je 6 ms. ATtiny1616 uvádí minimálně 8,8 ms blokování
-výstupu GPIO po resetu. Skutečné okno se musí prokázat pro
-náběh VDD a nastavení pojistek konkrétního cíle.
+MightyCore používá variantu `standard` z `platformio.ini`.
+PC1 leží mimo piny JTAG PC2–PC5. CTRL1 používají i klasické
+programovací režimy. Adaptér během HVPP, HVSP a dalších
+režimů odpoj. VTG napájí pouze samostatný 5V cíl. Jeho
+proudovou rezervu a napětí pod zátěží je třeba změřit.
+[Schéma HVprog2 rev. 1.4](HVprog2.jpg) ·
+[Toshiba TC7SZ125F](https://toshiba.semicon-storage.com/info/TC7SZ125F_datasheet_en_20171221.pdf?did=20049&prodName=TC7SZ125F)
 
-Primární LTC6993-1 má při `N_DIV=64` a `R_SET=390 kΩ` nominální
-šířku 499 µs. Samostatný LTC6993-1 s 510 kΩ dává 653 µs.
-Každý řídí jeden ze dvou sériových HV spínačů. Oba výstupy
-získají stejnou ověřenou hranu, ale mají vlastní časovací odpory.
-Přijetí hrany odebere ruční odjištění, takže opakování vyžaduje
-nové ruční odjištění. Při odpojení nebo poklesu napájení se
-uzamykací logika vrací do stavu s rozpojenými spínači. Ochranný
-interval 250 µs začíná až po otevření HV cesty. Samostatný
-komparátor TP nedovolí připojit datovou větev jen na základě
-vypršení intervalu. Celý čas nad prahem se měří na TP. Povolený
-rozsah cíle je 100 µs až 1 ms včetně vlivu spínačů, zdroje
-a zátěže. Zkrat spínače a otevřený časovací odpor patří do
-ověření prototypu. [LTC6993-1, vztah a tolerance času](https://www.analog.com/media/en/technical-documentation/data-sheets/LTC6993-6993-1-6993-2-6993-3-6993-4.pdf) · [ATtiny1616, 12V override a ochrana GPIO](https://ww1.microchip.com/downloads/aemDocuments/documents/MCU08/ProductDocuments/DataSheets/40001893B.pdf)
+## Zdroj a ukončení impulzu
 
-## Firmware, AVRDUDE a model
+PD3 zapíná MAX662A. PD2 v HIGH sepne T1, který stáhne
+PROGRST k zemi. PD2 v LOW T1 uvolní a napětí se dostane na
+PROGRST přes R9 (1 kΩ). Během impulzu je datová svorka D2
+od UPDI odpojená. Úbytek určuje proud přes R9 a propustný
+úbytek D1. Například při 12,0 V na výstupu MAX662A, celkové
+zátěži 100 µA a úbytku D1 0,2 V vychází odhad 11,7 V na
+UPDI. Jde o výpočet pro zadané hodnoty, skutečný odběr
+a propustný úbytek je potřeba změřit.
 
-Po `SETMODE 03` klient posílá napěťový parametr `07 = 01` a
-privátní parametr `81` se třemi bajty očekávané signatury.
-Samotná konfigurace výstupy nepřepíná. Až `ENTER` smí
-požádat adaptérovou logiku o jeden impulz. Po doběhu a potvrzení
-úrovně TP firmware připojí datovou větev, stáhne linku na 2 µs
-a čeká na její uvolnění do 250 µs. Následuje SYNC a sdílené
-UPDI LV transakce. Firmware ověří skutečnou signaturu před
-zpřístupněním paměťových zápisů. Signatura ve vstupním příkazu
-popisuje deklarovaný čip. Před impulzem se skutečný typ
-zajišťuje samostatnou paticí a kontrolou obsluhy.
+ATtiny1616 má aktivační práh v rozsahu 11,5–12,5 V a absolutní
+maximum RESET 13 V. Výstupní specifikace MAX662A je
+11,4–12,6 V za podmínek datasheetu, takže rozsahy neposkytují
+garanci aktivace každého kusu. Při ukončení impulzu T1 stáhne
+PROGRST. D1 se zavře a R2 vybíjí zbytkovou kapacitu na UPDI,
+zatímco K1 ještě izoluje PB0. C8 na HVprog2 může zůstat
+nabitý i po vypnutí MAX662A. Při zaseknutí firmware s aktivním
+PD3 a uvolněným T1 obvod impulz samostatně neukončí.
+[MAX662A](https://www.analog.com/media/en/technical-documentation/data-sheets/MAX662A.pdf) ·
+[BAT46GW](https://assets.nexperia.com/documents/data-sheet/BAT46GW.pdf) ·
+[ATtiny1616, §33.3.2.2, §37.2 a §37.8](https://ww1.microchip.com/downloads/aemDocuments/documents/MCU08/ProductDocuments/DataSheets/40001893B.pdf)
 
-Zamčený čip se v tomto profilu ohlásí chybou. AVRDUDE může po
-úspěšném vstupu zpracovat výslovné `-e` jako běžný NVM příkaz.
-Odemčení mazáním při vstupu (parametr `08 = 01`) se s UPDI HV
-odmítá. AVRDUDE neopakuje ENTER ani po ztrátě potvrzení.
-Aktivní UPDI relace po impulzu řeší nečinnost shodně s LV.
-Omezení impulzu obstarává adaptér samostatně.
+## Firmware a AVRDUDE
 
-Nativní režim `run_tests.py --updi-hv-simulation` jako jediný hlásí
-schopnost UPDI HV. Model zkouší podmínky přijetí impulzu,
-sekvenci 500 µs + 250 µs, chyby a nezávislé odpojení při
-zastaveném MCU. Produkční AVR kód modelového adaptéru neobsahuje.
-Model ověřuje digitální stavy a příkazy, elektrické hodnoty
-se budou měřit na prototypu.
+Profil `scratchmonkey_hvupdi` používá stávající příkazy
+XPROG a model ATtiny1616 se signaturou `1E 94 21`.
+Parametry 07 a 81 připraví relaci. Výstupy přepíná až `ENTER`.
 
-## Přejímka před fyzickou aktivací
+1. Firmware uvolní PB0, vypne VTG a drží PROGRST stažený
+   přes T1. Po ověření poklesu VTG přepne K1 na PROGRST
+   a zapne MAX662A. Po 10 ms zkontroluje, že VTG zůstalo nízko.
+2. Zapne VTG. V okně 6 ms od zapnutí čeká na 200 µs stabilní
+   úrovně dle ADC. PA7 měří VTG a náběh POR se ověří na prototypu.
+3. Uvolní T1 na 500 µs a znovu stáhne PROGRST. Ponechá K1
+   v poloze HV dalších 250 µs pro vybití uzlu UPDI.
+4. Vypne MAX662A, vrátí K1 na PB0 a čeká 5 ms na ustálení
+   kontaktu. Následuje krátký LOW na PB0 a sdílené UPDI transakce.
 
-1. Bez MCU ověřit bezpečné stavy spínačů při zapnutí, resetu,
-   odpojení USB a pomocných větví. Použít zkušební zátěž a měřit
-   současně HV na TP, PB0, VDD cíle a oba řídicí výstupy.
-2. Změřit napěťové pásmo a délku impulzu nad prahem včetně
-   překmitu, zbytkového napětí a mrtvé doby. Zkoušet držený
-   HV_REQ, reset v průběhu, zpětné napájení a blokování souběhu
-   spínačů. Ověřit bezpečný návrat včetně zbytkového náboje
-   napájení a C8 na původní desce.
-3. V samostatně schváleném měření připojit známý ATtiny1616
-   bez externího napájení a zkontrolovat POR a pouze čtení
-   signatury. Zápisy a cíle s GPIO funkcí vyžadují vlastní
-   přejímku.
+Firmware ověří skutečnou signaturu před zpřístupněním paměťových
+zápisů. Zamčený čip se ohlásí chybou. AVRDUDE provede případné
+výslovné `-e` jako běžný NVM příkaz po úspěšném vstupu.
+Po ztrátě potvrzení AVRDUDE ENTER neopakuje. Při chybě nebo
+ukončení jsou MAX662A i VTG vypnuté, T1 drží PROGRST u země
+a PC1 je uvolněný.
+
+`run_tests.py --updi-hv-simulation` zapíná digitální model.
+Model ověřuje pořadí spínání, načasování povelů a odpověď
+cíle. Produkční sestavení pro ATmega32 má fyzické UPDI HV
+vypnuté.
+
+## Ověření prototypu před fyzickou aktivací
+
+1. Bez cíle ověřit kontinuitu K1, polaritu diod a oddělení
+   obou větví při přepnutí nebo výpadku napájení. Ověřit napájení
+   cívky při pulzu a dobu návratu kontaktu.
+2. Se zkušební zátěží změřit PROGRST, UPDI, PB0 a VTG u patice.
+   Ověřit amplitudu a skutečnou délku HV impulzu 100 µs až 1 ms,
+   překmit pod 13 V, čas od POR a pokles UPDI před návratem K1
+   k PB0. Ověřit chování při resetu řadiče a při výpadku napájení.
+3. Na známém ATtiny1616 ověřit čtení signatury, úrovně
+   UPDI a spolehlivost při 38 400 baud. Zopakovat s cílem
+   s konfigurací RESET a GPIO podle požadovaného použití.

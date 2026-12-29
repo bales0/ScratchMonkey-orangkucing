@@ -349,8 +349,8 @@ bool Start(bool eraseToEnter, bool highVoltage)
     }
 #ifdef SMO_UPDI_HV_SIMULATION
     else {
-        // HV is disconnected and the adapter checked the target node.
-        // A low then releases the UPDI reset. Wait for the target to let go.
+        // After the modeled pulse and recovery interval, a low releases
+        // the UPDI reset. Wait for the target to let go.
         Drive(true);
         delayMicroseconds(2);
         Drive(false);

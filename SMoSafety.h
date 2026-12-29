@@ -23,11 +23,14 @@ inline void SMoStopClock()
 #endif
 }
 
+constexpr int SMO_VTG_HIGH_ADC = 743;
+constexpr int SMO_VTG_LOW_ADC = 10;
+
 inline bool SMoWaitVoltage(bool high)
 {
 #ifdef SMO_AVCC
     const uint32_t started = millis();
-    while (high ? analogRead(SMO_AVCC) < 743 : analogRead(SMO_AVCC) > 10)
+    while (high ? analogRead(SMO_AVCC) < SMO_VTG_HIGH_ADC : analogRead(SMO_AVCC) > SMO_VTG_LOW_ADC)
         if ((uint32_t)(millis() - started) >= DEFAULTTIMEOUT)
             return false;
 #else

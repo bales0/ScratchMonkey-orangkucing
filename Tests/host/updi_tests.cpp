@@ -201,8 +201,11 @@ void updi_hv_tests()
         check(dispatch(auth)[2]==0 && !target.hvPowered && !target.hvPulses,
               "UPDI HV SET_PARAM switched the adapter");
         check(dispatch(enter)[2]==0 && target.hvPulses==1, "UPDI HV ENTER");
-        check(!target.hvConnected && target.hvData && target.hvPowered && target.hvHandshakes==1 &&
-              target.hvEnd-target.hvStart==500 && target.hvDataAt-target.hvEnd>=250,
+        check(!target.hvPulseHigh && !target.hvRouted && !target.hvPumpOn &&
+              target.hvPowered && target.hvHandshakes==1 &&
+              target.hvPulseEdges==1 && target.hvEnd-target.hvStart==500 &&
+              target.hvSwitchedAt-target.hvEnd>=250 &&
+              target.hvWakeAt-target.hvSwitchedAt>=5002,
               "UPDI HV order or pulse width");
         check(!mockPins[11] && mockPins[10]==HIGH && !SMoXPROG::HighVoltageActive(),
               "UPDI HV after entry kept HV or armed the HV idle timer");
@@ -210,34 +213,37 @@ void updi_hv_tests()
         check(dispatch({0x51,3})[1]==STATUS_CMD_FAILED && dispatch(enter)[2]==XPRG_ERR_FAILED &&
               target.hvPulses==1,"UPDI HV active mode changed or replayed");
         check(dispatch({0x50,2})[2]==0,"UPDI HV LEAVE");
-        check(!target.hvPowered && !target.hvData && !target.hvConnected,"UPDI HV LEAVE adapter cleanup");
+        check(!target.hvPowered && !target.hvPulseHigh && mockPinModes[17]==INPUT,
+              "UPDI HV LEAVE adapter cleanup");
         Clean();
         Select();
         check(dispatch(enter)[2]!=XPRG_ERR_OK && target.hvPulses==1,"UPDI LV fell back to HV");
         Clean();
     }
 
-    for (unsigned fault=0; fault<11; ++fault) {
+    for (unsigned fault=0; fault<10; ++fault) {
         UPDIDevice target("updi-hv-tiny1");
         target.Attach();
         target.hvPresent=fault!=0;
         target.hvExternalPower=fault==1;
         target.hvBadPOR=fault==2;
         target.hvRailReady=fault!=3;
-        target.hvWrongSocket=fault==4;
-        target.hvMissingAck=fault==5;
-        target.hvUnsafeLine=fault==6;
-        target.hvWakeStuck=fault==7;
-        target.locked=fault==8;
-        target.hvFault=fault==10;
-        if (fault==9) target.memory[0x1102]^=1;
-        const uint8_t errors[]={XPRG_ERR_FAILED,XPRG_ERR_TIMEOUT,XPRG_ERR_TIMEOUT,XPRG_ERR_TIMEOUT,
-            XPRG_ERR_TIMEOUT,XPRG_ERR_TIMEOUT,XPRG_ERR_TIMEOUT,XPRG_ERR_TIMEOUT,
-            XPRG_ERR_LOCKED,XPRG_ERR_ILLEGAL_PARAM,XPRG_ERR_FAILED};
+        target.absent=fault==4;
+        target.hvUnsafeLine=fault==5;
+        target.hvWakeStuck=fault==6;
+        target.locked=fault==7;
+        if (fault==8) target.memory[0x1102]^=1;
+        if (fault==9) target.hvVtgRiseUs=5900;
+        const uint8_t errors[]={XPRG_ERR_TIMEOUT,XPRG_ERR_TIMEOUT,XPRG_ERR_TIMEOUT,XPRG_ERR_TIMEOUT,
+            XPRG_ERR_TIMEOUT,XPRG_ERR_TIMEOUT,XPRG_ERR_TIMEOUT,XPRG_ERR_LOCKED,
+            XPRG_ERR_ILLEGAL_PARAM,XPRG_ERR_TIMEOUT};
         SelectHV();
         check(dispatch(auth)[2]==0 && dispatch(enter)[2]==errors[fault],"UPDI HV failed entry status");
-        check(target.hvPulses==unsigned(fault>=5 && fault<=9) && !target.erases && !target.writes &&
-              !target.hvPowered && !target.hvConnected && !target.hvData,"UPDI HV unsafe failed entry");
+        check(target.hvPulseEdges==unsigned(fault!=1 && fault!=9) &&
+              target.hvPulses==unsigned(fault==2 || (fault>=4 && fault<=8)) &&
+              !target.erases && !target.writes && !target.hvPowered && !target.hvPulseHigh &&
+              !target.hvRouted && !target.hvPumpOn && mockPinModes[17]==INPUT,
+              "UPDI HV failed entry cleanup or unwanted pulse");
         check(dispatch(enter)[2]==XPRG_ERR_ILLEGAL_PARAM, "UPDI HV failed ENTER kept authorization");
         Clean();
     }
@@ -248,35 +254,47 @@ void updi_hv_tests()
         SelectHV();
         check(dispatch(auth)[2]==0 && dispatch(enter)[2]==0,"UPDI HV entry before link loss");
         if (powerLoss) {
-            target.HVAbort();
+            target.HVPower(false);
             check(Read(0x1100,3)[2]!=XPRG_ERR_OK,"UPDI HV read after target power loss");
         } else {
             mockTime+=SMoSession::kIdleTimeout;
             SMoSession::Poll();
         }
-        check(!target.hvPowered && !target.hvConnected && !target.hvData && target.hvPulses==1,
+        check(!target.hvPowered && !target.hvPulseHigh && target.hvPulses==1,
               "UPDI HV active fault kept adapter energized");
         Clean();
     }
 
-    for (bool reset : {false,true}) {
+    {
         UPDIDevice target("updi-hv-tiny1");
         target.Attach();
-        target.HVPower(false);
-        target.AdvanceHV(300);
-        check(target.HVPower(true), "UPDI HV adapter target power");
-        target.AdvanceHV(200);
-        check(target.HVTrigger() && !target.HVConnectData() && !target.HVTrigger(),
-              "UPDI HV adapter interlock or one-shot");
-        if (reset) {
-            target.AdvanceHV(150);
-            target.HVAbort();
-        }
-        // A stopped MCU cannot service status polling or close the data relay.
-        target.AdvanceHV(5000);
-        check(!target.hvConnected && !target.hvData && target.hvPulses==1 &&
-              target.hvEnd-target.hvStart==(reset ? 150U : 500U) && !target.HVTrigger(),
-              "UPDI HV independent cutoff/reset");
+        target.hvVtgRiseUs=1200;
+        SelectHV();
+        check(dispatch(auth)[2]==0 && dispatch(enter)[2]==0 &&
+              target.hvStart-target.hvPowerAt>=1400,"UPDI HV waited for VTG to stabilize");
+        check(dispatch({0x50,2})[2]==0,"UPDI HV LEAVE after delayed VTG");
+        Clean();
     }
-    std::cout<<"PASS UPDI HV: authorization, adapter isolation, POR, hard pulse limit, wake, cleanup and no fallback\n";
+    {
+        UPDIDevice target("updi-hv-tiny1");
+        target.HVSelect(true);
+        target.HVPump(true);
+        target.AdvanceHV(10000);
+        target.HVPower(true);
+        target.AdvanceHV(200);
+        check(!target.hvPulseHigh && !target.hvPulses,
+              "UPDI HV select and pump bypassed the PROGRST clamp");
+        target.HVClamp(false);
+        target.AdvanceHV(5000);
+        check(target.hvPulseHigh && target.hvPulses==1,
+              "UPDI HV model incorrectly cut off PROGRST with PD2 still low");
+        target.HVClamp(true);
+        check(!target.hvPulseHigh && target.hvRouted,
+              "UPDI HV clamp did not terminate the pulse with the contact still selected");
+        target.AdvanceHV(250);
+        target.HVPump(false);
+        target.HVSelect(false);
+        target.HVPower(false);
+    }
+    std::cout<<"PASS UPDI HV: authorization, VTG, PROGRST clamp and pulse, data return, wake, cleanup and no fallback\n";
 }

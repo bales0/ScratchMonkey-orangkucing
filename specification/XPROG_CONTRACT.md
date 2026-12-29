@@ -78,7 +78,7 @@ SIGN_ON. Staged konfigurace se po 30 s zahodí a vyčistí se rozpracovaný
 rámec. Dotaz na schopnosti lhůtu neobnovuje. Aktivní UPDI má samostatnou
 30s lhůtu, kterou obnoví pouze úspěšný příkaz UPDI. Při chybě linky,
 SIGN_ON a expiraci se uvolní PB0, zastaví Timer2 a vypne VTG. U UPDI HV
-se také vypne napájení cíle v adaptéru a rozpojí obě větve.
+se také vypne MAX662A, PROGRST zůstane stažený a PC1 se uvolní.
 
 Zamčený čip vrátí LOCKED před odesláním programovacího klíče. AVRDUDE
 smí poslat povolení 08 = 01 pouze při výslovném `-e` bez `-n`. Firmware
@@ -89,8 +89,8 @@ a ověří signaturu. Zamčený čip dovoluje ověřit SIB, signaturu až po
 
 V modelu UPDI HV platí volba signatury jen pro právě připravenou relaci.
 Spotřebuje se před ENTER. Signatura ve zprávě deklaruje cílový typ.
-Přítomnost správné patice, POR a limity impulzu ověřuje adaptér,
-skutečná signatura se následně kontroluje přes UPDI. LV parametr 08 = 01
+Model sleduje VTG, vybírá větev přes PC1 a řídí impulz na PROGRST. Skutečná signatura
+se následně kontroluje přes UPDI. LV parametr 08 = 01
 se s UPDI HV odmítá. AVRDUDE po zamčeném cíli nebo po ztrátě potvrzení
 ENTER relaci ukončí bez dalšího impulzu. Následný čipový ERASE u už
 aktivního NVMCTRL v0 může pokračovat v téže relaci.

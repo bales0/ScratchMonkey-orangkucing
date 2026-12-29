@@ -35,11 +35,6 @@ uint32_t mockUPDIHVMicros()
     else mockMicroseconds += 10;
     return mockMicroseconds;
 }
-uint8_t mockUPDIHVStatus() { return device ? device->HVStatus() : 0; }
-bool mockUPDIHVPower(bool on) { return device && device->HVPower(on); }
-bool mockUPDIHVTrigger() { return device && device->HVTrigger(); }
-bool mockUPDIHVConnectData() { return device && device->HVConnectData(); }
-void mockUPDIHVAbort() { if (device) device->HVAbort(); }
 void mockUPDIDrive(bool low)
 {
     DDRB = (uint8_t(DDRB) & 0xfeU) | unsigned(low);
@@ -72,95 +67,104 @@ UPDIDevice::UPDIDevice(const std::string &name)
 
 UPDIDevice::~UPDIDevice()
 {
-    if (device == this) device = nullptr;
+    if (device != this) return;
+    if (hvAdapterSelected) {
+        mockPinWriteHook = {};
+        mockAnalogReadHook = {};
+    }
+    device = nullptr;
 }
 
 void UPDIDevice::Attach()
 {
     device = this;
+    if (!hvAdapterSelected) return;
+    mockPinWriteHook = [this](int pin, int value) {
+        if (pin == 10) HVClamp(value == HIGH); // PD2 drives the PROGRST clamp
+        if (pin == 11) HVPump(value == HIGH); // PD3 enables MAX662A
+        if (pin == 13) HVPower(value == 255); // PD5 drives the VTG buffer
+        if (pin == 17) HVSelect(value == HIGH); // PC1 selects PROGRST or PB0
+    };
+    mockAnalogReadHook = [this](int pin) {
+        Require(pin == 31, "UPDI HV sampled a pin other than PA7/VTG");
+        return HVVoltage();
+    };
 }
 
-void UPDIDevice::CheckHVIsolation() const
+int UPDIDevice::HVVoltage() const
 {
-    Require(!(hvConnected && hvData), "UPDI HV and data branches overlap");
-    Require(!hvConnected || (hvPowered && !txLow), "UPDI HV without power or with driven data");
-}
-
-void UPDIDevice::EndHVPulse(uint32_t time)
-{
-    hvConnected = false;
-    hvEnd = time;
+    if (hvExternalPower) return 820;
+    return hvPowered && uint32_t(mockMicroseconds - hvPowerAt) >= hvVtgRiseUs ? 820 : 0;
 }
 
 void UPDIDevice::AdvanceHV(unsigned us)
 {
-    mockMicroseconds += us;
-    // Independent adapter clock: a stalled firmware or a held request
-    // cannot keep the relay closed past the adapter one-shot deadline.
-    if (hvConnected && uint32_t(mockMicroseconds-hvStart) >= 500)
-        EndHVPulse(hvStart+500);
-    CheckHVIsolation();
+    mockMicroseconds += us; // This circuit has no one-shot to clear a held GPIO.
 }
 
-uint8_t UPDIDevice::HVStatus()
+void UPDIDevice::HVPower(bool enabled)
 {
-    AdvanceHV(0);
-    if (!hvPresent) return 0;
-    if (hvFault) return SMO_UPDI_HV_ADAPTER | SMO_UPDI_HV_FAULT;
-    uint8_t status = SMO_UPDI_HV_ADAPTER;
-    const uint32_t sincePowerOn = mockMicroseconds - hvPowerAt;
-    if (!hvPowered && !hvExternalPower && uint32_t(mockMicroseconds-hvOffAt) >= 300)
-        status |= SMO_UPDI_HV_OFF;
-    if (hvPowered && hvArmed && !hvBadPOR && !hvWrongSocket && hvRailReady &&
-        sincePowerOn >= 200 && sincePowerOn <= 6000)
-        status |= SMO_UPDI_HV_READY;
-    if (hvPowered && !hvArmed && hvPulses && !hvConnected && !hvMissingAck) {
-        status |= SMO_UPDI_HV_DONE;
-        if (!hvUnsafeLine && uint32_t(mockMicroseconds-hvEnd) >= 250)
-            status |= SMO_UPDI_HV_SAFE;
-    }
-    return status;
-}
-
-bool UPDIDevice::HVPower(bool on)
-{
-    if (!hvPresent || (on && !(HVStatus() & SMO_UPDI_HV_OFF))) return false;
-    if (!on) HVAbort();
-    else {
-        hvPowered = true;
+    if (enabled == hvPowered) return;
+    hvPowered = enabled;
+    if (enabled) {
         hvPowerAt = mockMicroseconds;
+        hvOffBeforePower = !hvExternalPower && uint32_t(hvPowerAt - hvOffAt) >= 300;
+    } else {
+        hvOffAt = mockMicroseconds;
+        hvWaking = hvHandshakeLow = hvPulseAccepted = false;
+        ClearTraffic();
     }
-    return true;
 }
 
-bool UPDIDevice::HVTrigger()
+void UPDIDevice::HVPump(bool enabled)
 {
-    if (!(HVStatus() & SMO_UPDI_HV_READY) || hvConnected || hvData || txLow) return false;
-    hvArmed = false;
-    hvConnected = true;
-    hvStart = mockMicroseconds;
-    ++hvPulses;
-    CheckHVIsolation();
-    return true;
+    if (enabled == hvPumpOn) return;
+    Require(hvClamped, "UPDI HV switched MAX662A with PROGRST released");
+    hvPumpOn = enabled;
+    if (enabled) hvPumpAt = mockMicroseconds;
 }
 
-bool UPDIDevice::HVConnectData()
+void UPDIDevice::HVSelect(bool hv)
 {
-    if (!(HVStatus() & SMO_UPDI_HV_SAFE)) return false;
-    hvData = true;
-    hvDataAt = mockMicroseconds;
-    CheckHVIsolation();
-    return true;
+    if (hv == hvRouted) return;
+    Require(hvClamped && !txLow && !(uint8_t(DDRB) & 1),
+            "UPDI HV moved the contact with PROGRST released or PB0 driving");
+    if (hv) {
+        Require(!hvPowered, "UPDI HV selected PROGRST after VTG was switched on");
+        hvReleasedInSelection = false;
+    } else {
+        Require(!hvPumpOn, "UPDI HV returned to data with MAX662A still enabled");
+        Require(!hvReleasedInSelection || uint32_t(mockMicroseconds - hvEnd) >= 250,
+                "UPDI HV returned to data before UPDI had time to discharge");
+    }
+    hvRouted = hv;
+    hvSwitchedAt = mockMicroseconds;
 }
 
-void UPDIDevice::HVAbort()
+void UPDIDevice::HVClamp(bool clamped)
 {
-    hvData = false;
-    if (hvConnected) EndHVPulse(mockMicroseconds);
-    hvPowered = false;
-    hvOffAt = mockMicroseconds;
-    hvWaking = hvHandshakeLow = false;
-    CheckHVIsolation();
+    if (clamped == hvClamped) return;
+    hvClamped = clamped;
+    if (!clamped) {
+        Require(hvPowered && hvRouted && hvPumpOn && !txLow && !(uint8_t(DDRB) & 1),
+                "UPDI HV released PROGRST before power and isolation were set up");
+        Require(uint32_t(mockMicroseconds - hvSwitchedAt) >= 1250 &&
+                uint32_t(mockMicroseconds - hvPumpAt) >= 1000,
+                "UPDI HV released PROGRST before the contact or pump settled");
+        hvReleasedInSelection = true;
+        ++hvPulseEdges;
+        hvPulseHigh = hvPresent && hvRailReady;
+        if (hvPulseHigh) ++hvPulses;
+        hvStart = mockMicroseconds;
+        hvPulseAccepted = hvPulseHigh && !hvBadPOR && hvOffBeforePower &&
+            uint32_t(hvStart - hvPowerAt) >= hvVtgRiseUs + 200 &&
+            uint32_t(hvStart - hvPowerAt) < 6000;
+    } else {
+        hvPulseHigh = false;
+        hvEnd = mockMicroseconds;
+        const uint32_t width = hvEnd - hvStart;
+        hvPulseAccepted = hvPulseAccepted && width >= 100 && width <= 1000;
+    }
 }
 
 uint8_t UPDIDevice::Tick()
@@ -223,7 +227,7 @@ void UPDIDevice::ServiceInterrupt()
 
 bool UPDIDevice::High()
 {
-    if (hvAdapterSelected && (!hvData || !hvPowered)) return false;
+    if (hvAdapterSelected && hvPowered && hvUnsafeLine) return false;
     if (hvWaking && (hvWakeStuck || uint32_t(mockMicroseconds-hvWakeAt) < 40)) return false;
     if (txLow || collide) return false;
     const unsigned now = tick*kPrecision;
@@ -252,9 +256,13 @@ void UPDIDevice::Drive(bool low)
         rx.clear();
         return;
     }
+    if (hvAdapterSelected) {
+        Require(!hvRouted || !low, "UPDI data driven with the HV contact selected");
+        if (!hvPulseAccepted || !hvPowered || hvPulseHigh) return;
+    }
     if (hvAdapterSelected && !hvWaking) {
-        Require(!hvConnected || !low, "UPDI data driven during HV");
-        if (!hvData || !hvPowered) return;
+        Require(!low || uint32_t(mockMicroseconds - hvSwitchedAt) >= 1000,
+                "UPDI data driven before the contact returned to PB0");
         if (low) {
             hvHandshakeLow = true;
             hvLowAt = mockMicroseconds;
