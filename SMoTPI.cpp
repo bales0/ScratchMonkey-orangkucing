@@ -37,7 +37,7 @@ static bool sHighVoltageUsed;
 
 bool SMoTPI::Available()
 {
-#if defined(SMO_TPI_SIMULATION) && SMO_LAYOUT==SMO_LAYOUT_HVPROG2
+#if (defined(SMO_TPI_SIMULATION) || defined(SMO_HVPROG2_HARDWARE_TEST)) && SMO_LAYOUT==SMO_LAYOUT_HVPROG2
     return true;
 #else
     return false;
@@ -184,7 +184,7 @@ static bool TPIEnableTarget(bool highVoltage)
     if (highVoltage) {
         SMoTPI::MarkHighVoltageUsed();
         digitalWrite(SMO_HVENABLE, HIGH);
-        // Model allowance only. Measure MAX662A settling on the real board.
+        // Verify MAX662A settling on the board during hardware tests.
         delay(10);
         digitalWrite(SMO_HVRESET, LOW); // release clamp onto the 12 V branch
         sHighVoltageActive = true;
@@ -193,7 +193,7 @@ static bool TPIEnableTarget(bool highVoltage)
         delay(128); // ATtiny4/5/9/10 tTOUT; analog RESET threshold still needs measurement
         digitalWrite(SMO_HVRESET, HIGH); // hold RESET low throughout LV communication
     }
-    delayMicroseconds(2); // model guard; qualify at the actual RESET pin
+    delayMicroseconds(2); // Check at the target RESET pin during hardware tests.
 
     // PB4 is SPI SS only. Preload idle-high data/clock before making outputs.
     digitalWrite(SS, HIGH);
@@ -262,7 +262,6 @@ WaitWhileNVMControllerBusy(void)
 uint16_t
 SMoTPI::EnterProgmode(uint8_t resetMode)
 {
-    // An AVR build advertises no TPI capability pending hardware qualification.
     // Once HV was used, GPIO alone cannot prove C8 is safe to release in LV.
     if (!Available() || resetMode > SMO_XPRG_RESET_HV ||
         (resetMode == SMO_XPRG_RESET_LV && sHighVoltageUsed)) {

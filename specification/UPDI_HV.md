@@ -81,8 +81,13 @@ a PC1 je uvolněný.
 
 `run_tests.py --updi-hv-simulation` zapíná digitální model.
 Model ověřuje pořadí spínání, načasování povelů a odpověď
-cíle. Produkční sestavení pro ATmega32 má fyzické UPDI HV
-vypnuté.
+cíle. Sestavení ATmega32 s `SMO_HVPROG2_HARDWARE_TEST`
+povoluje fyzický režim. Timer2 nastaví porovnání po přibližně
+500 µs. Obsluha porovnání znovu sepne T1. Pokud hlavní kód
+nezaznamená ukončení do 750 µs, sám sepne T1 a vrátí timeout.
+Při úplném zastavení řadiče nebo dlouhodobém zákazu přerušení
+je pro zaručenou mez zapotřebí nezávislá ochrana v adaptéru.
+Taková ochrana v tomto schématu chybí.
 
 ## Ověření prototypu před fyzickou aktivací
 

@@ -205,7 +205,7 @@ void updi_hv_tests()
               target.hvPowered && target.hvHandshakes==1 &&
               target.hvPulseEdges==1 && target.hvEnd-target.hvStart==500 &&
               target.hvSwitchedAt-target.hvEnd>=250 &&
-              target.hvWakeAt-target.hvSwitchedAt>=5002,
+              target.hvWakeAt-target.hvSwitchedAt>=5001,
               "UPDI HV order or pulse width");
         check(!mockPins[11] && mockPins[10]==HIGH && !SMoXPROG::HighVoltageActive(),
               "UPDI HV after entry kept HV or armed the HV idle timer");

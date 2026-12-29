@@ -17,7 +17,7 @@
 
 bool SMoUPDI::Available()
 {
-#ifdef SMO_UPDI_SIMULATION
+#if defined(SMO_UPDI_SIMULATION) || defined(SMO_HVPROG2_HARDWARE_TEST)
     return true;
 #else
     return false;
@@ -46,7 +46,7 @@ constexpr uint8_t kPageWrite = 1, kPageErase = 2, kPageEraseWrite = 3, kBufferCl
 constexpr uint8_t kChipErase = 5, kEepromErase = 6, kFuseWrite = 7;
 
 bool sOwnsTarget, sMega;
-#ifdef SMO_UPDI_HV_SIMULATION
+#if defined(SMO_UPDI_HV_SIMULATION) || defined(SMO_HVPROG2_HARDWARE_TEST)
 bool sUsesHVAdapter;
 #endif
 uint8_t sError, sEepromPage;
@@ -329,7 +329,7 @@ bool Start(bool eraseToEnter, bool highVoltage)
         analogWrite(SMO_SVCC, 255);
         if (!SMoWaitVoltage(true)) return Fail(XPRG_ERR_TIMEOUT);
     }
-#ifdef SMO_UPDI_HV_SIMULATION
+#if defined(SMO_UPDI_HV_SIMULATION) || defined(SMO_HVPROG2_HARDWARE_TEST)
     else {
         sUsesHVAdapter = true;
         const uint8_t activated = SMoUPDIHV::Activate();
@@ -347,16 +347,24 @@ bool Start(bool eraseToEnter, bool highVoltage)
         Drive(false);
         delayMicroseconds(60);
     }
-#ifdef SMO_UPDI_HV_SIMULATION
+#if defined(SMO_UPDI_HV_SIMULATION) || defined(SMO_HVPROG2_HARDWARE_TEST)
     else {
-        // After the modeled pulse and recovery interval, a low releases
-        // the UPDI reset. Wait for the target to let go.
+        // The falling edge releases UPDI reset. Four AVR clocks at
+        // 7.3728 MHz leave PB0 low for about 0.54 us.
+#ifdef SMO_UPDI_HV_SIMULATION
         Drive(true);
-        delayMicroseconds(2);
+        delayMicroseconds(1);
         Drive(false);
-        const uint32_t started = mockUPDIHVMicros();
+#else
+        {
+            const InterruptWindow irq;
+            asm volatile("sbi %0, %1\n\tnop\n\tnop\n\tcbi %0, %1"
+                         :: "I" (_SFR_IO_ADDR(DDRB)), "I" (PB0) : "memory");
+        }
+#endif
+        const uint32_t started = SMoUPDIHV::TimeUs();
         while (!High()) {
-            if (uint32_t(mockUPDIHVMicros() - started) >= 250)
+            if (uint32_t(SMoUPDIHV::TimeUs() - started) >= 250)
                 return Fail(XPRG_ERR_TIMEOUT);
         }
     }
@@ -413,7 +421,7 @@ void SMoUPDI::Release()
     digitalWrite(SMO_HVRESET, HIGH);
     SMoStopClock();
     Drive(false);
-#ifdef SMO_UPDI_HV_SIMULATION
+#if defined(SMO_UPDI_HV_SIMULATION) || defined(SMO_HVPROG2_HARDWARE_TEST)
     if (sUsesHVAdapter) SMoUPDIHV::Release();
     sUsesHVAdapter = false;
 #endif

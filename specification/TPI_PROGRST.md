@@ -1,8 +1,9 @@
 # TPI LV/HV přes PROGRST na HVprog2 rev. 1.4
 
-A4 ověřuje obě varianty v nativním modelu ATmega32. Sestavení pro AVR
-inzeruje pouze PDI. Pokus použít příznak simulace při překladu pro AVR
-zastaví překlad. Piny a časy níže jsou podklad pro přejímku.
+A4 ověřuje obě varianty v nativním modelu ATmega32. Pro fyzické testy
+je zpřístupní sestavení s `SMO_HVPROG2_HARDWARE_TEST`. Příznak
+simulace při překladu pro AVR zastaví překlad. Piny a časy níže jsou
+podklad pro přejímku.
 
 Použij zapojení větve JP2 z [TPI adaptéru](TPI.jpg) pro oba režimy.
 Čísla jsou elektrické kontakty ze [schématu HVprog2](HVprog2.jpg).

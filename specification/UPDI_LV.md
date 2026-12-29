@@ -1,9 +1,9 @@
 # UPDI LV pro HVprog2 s ATmega32
 
 Etapa A5 implementuje UPDI LV pro tinyAVR 0/1 a megaAVR 0 s NVMCTRL v0.
-Model je ověřený s ATtiny202, ATtiny1616 a ATmega4809. Aktivaci na
-fyzické desce blokuje capability maska. Samostatný model a návrh adaptéru
-popisuje [UPDI HV](UPDI_HV.md).
+Model je ověřený s ATtiny202, ATtiny1616 a ATmega4809. Pro fyzické testy
+je režim dostupný v sestavení s `SMO_HVPROG2_HARDWARE_TEST`.
+Samostatný návrh adaptéru popisuje [UPDI HV](UPDI_HV.md).
 
 ## Zapojení pro budoucí měření
 
