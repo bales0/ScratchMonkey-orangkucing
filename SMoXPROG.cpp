@@ -23,6 +23,7 @@
 #include "SMoUPDI.h"
 #include "SMoUPDIHV.h"
 #include "SMoSession.h"
+#include <string.h>
 
 static constexpr SMoXPROG::param_t kDefaultParams = {0, 0, 0x33, 0x32, 0};
 SMoXPROG::param_t SMoXPROG::XPRGParam = kDefaultParams;
@@ -34,7 +35,7 @@ static uint8_t sMode = kUnselected;
 static uint8_t sResetMode = kUnselected;
 static uint32_t sConfiguredAt;
 static bool sEraseToEnter;
-static bool sHVTargetSelected;
+static uint8_t sExpectedHVSignature[3];
 
 static uint16_t ReadBE16(const uint8_t *bytes)
 {
@@ -164,9 +165,9 @@ static uint8_t SetParam()
     if (sState != XprogState::Selected) return XPRG_ERR_ILLEGAL_PARAM;
     if (sMode == XPRG_MODE_UPDI && param == SMO_XPRG_PARAM_HVUPDI_SIGNATURE) {
         if (SMoCommand::gSize != 6 || sResetMode != SMO_XPRG_RESET_HV ||
-            !SMoUPDIHV::Available() || !SMoUPDIHV::ApprovedSignature(XPRG_Body+2))
+            !SMoUPDIHV::Available() || XPRG_Body[2] != 0x1e)
             return XPRG_ERR_ILLEGAL_PARAM;
-        sHVTargetSelected = true;
+        memcpy(sExpectedHVSignature, XPRG_Body+2, sizeof(sExpectedHVSignature));
         sConfiguredAt = millis();
         return XPRG_ERR_OK;
     }
@@ -281,12 +282,14 @@ void SMoXPROG::XPROG()
         else if (sMode == XPRG_MODE_UPDI) {
             const bool eraseToEnter = sEraseToEnter;
             const bool highVoltage = sResetMode == SMO_XPRG_RESET_HV;
-            const bool hvTargetSelected = sHVTargetSelected;
+            const uint8_t hvSignature[] = {
+                sExpectedHVSignature[0], sExpectedHVSignature[1], sExpectedHVSignature[2]
+            };
             sEraseToEnter = false;
-            sHVTargetSelected = false;
+            sExpectedHVSignature[0] = 0;
             if (highVoltage && !SMoUPDIHV::Available()) XPRG_Body[1] = XPRG_ERR_FAILED;
-            else if (highVoltage && !hvTargetSelected) XPRG_Body[1] = XPRG_ERR_ILLEGAL_PARAM;
-            else XPRG_Body[1] = SMoUPDI::Enter(eraseToEnter, highVoltage);
+            else if (highVoltage && !hvSignature[0]) XPRG_Body[1] = XPRG_ERR_ILLEGAL_PARAM;
+            else XPRG_Body[1] = SMoUPDI::Enter(eraseToEnter, highVoltage ? hvSignature : nullptr);
         }
         else {
             DiscardConfiguration();
@@ -390,7 +393,7 @@ void SMoXPROG::ResetSession()
     sState = XprogState::Idle;
     sMode = sResetMode = kUnselected;
     sEraseToEnter = false;
-    sHVTargetSelected = false;
+    sExpectedHVSignature[0] = 0;
     XPRGParam = kDefaultParams;
     if (SMoCommand::gProgrammingMode == CMD_XPROG)
         SMoCommand::gProgrammingMode = 0;

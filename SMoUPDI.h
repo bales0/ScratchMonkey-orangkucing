@@ -5,7 +5,7 @@
 
 namespace SMoUPDI {
     bool Available();
-    uint8_t Enter(bool eraseToEnter, bool highVoltage);
+    uint8_t Enter(bool eraseToEnter, const uint8_t *hvSignature);
     uint8_t Leave();
     void Release();
     uint8_t SetParam(uint8_t parameter, uint16_t value);

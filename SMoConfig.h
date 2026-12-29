@@ -45,9 +45,8 @@
 #error Unknown Arduino platform, help me define the correct pin layout
 #endif
 
-#if defined(SMO_HVPROG2_HARDWARE_TEST) && \
-    (!defined(__AVR__) || !defined(__AVR_ATmega32__) || F_CPU != 7372800L)
-#error SMO_HVPROG2_HARDWARE_TEST requires ATmega32 at 7.3728 MHz
+#if defined(__AVR__) && defined(__AVR_ATmega32__) && F_CPU == 7372800L
+#define SMO_HVPROG2_XPROG
 #endif
 
 //

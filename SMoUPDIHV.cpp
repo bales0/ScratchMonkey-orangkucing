@@ -1,10 +1,9 @@
 // ScratchMonkey BSD license.
 #include <Arduino.h>
 #include "SMoSafety.h"
-#include "SMoTPI.h"
 #include "SMoUPDIHV.h"
 #include "SMoXPROG.h"
-#if defined(__AVR__) && defined(SMO_HVPROG2_HARDWARE_TEST)
+#ifdef SMO_HVPROG2_XPROG
 #include <util/atomic.h>
 #endif
 
@@ -13,7 +12,7 @@
 #error SMO_UPDI_HV_SIMULATION requires the native UPDI mock environment
 #endif
 
-#if defined(SMO_UPDI_HV_SIMULATION) || defined(SMO_HVPROG2_HARDWARE_TEST)
+#if defined(SMO_UPDI_HV_SIMULATION) || defined(SMO_HVPROG2_XPROG)
 
 namespace {
 constexpr uint8_t kSelectPin = 17; // MightyCore PC1, HV_PROG.10
@@ -63,11 +62,6 @@ uint32_t SMoUPDIHV::TimeUs()
 #endif
 }
 
-bool SMoUPDIHV::ApprovedSignature(const uint8_t *signature)
-{
-    return signature[0] == 0x1e && signature[1] == 0x94 && signature[2] == 0x21;
-}
-
 uint8_t SMoUPDIHV::Activate()
 {
     digitalWrite(kSelectPin, LOW);
@@ -77,7 +71,6 @@ uint8_t SMoUPDIHV::Activate()
     // Start the pump and let the contact select PROGRST with VTG off
     // and T1 still clamping PROGRST. PB0 remains released.
     digitalWrite(kSelectPin, HIGH);
-    SMoTPI::MarkHighVoltageUsed();
     digitalWrite(SMO_HVENABLE, HIGH);
     delayMicroseconds(kPrepareUs);
     if (analogRead(SMO_AVCC) > SMO_VTG_LOW_ADC) return XPRG_ERR_TIMEOUT;
@@ -119,7 +112,6 @@ void SMoUPDIHV::Release()
 #else
 
 bool SMoUPDIHV::Available() { return false; }
-bool SMoUPDIHV::ApprovedSignature(const uint8_t *) { return false; }
 uint8_t SMoUPDIHV::Activate() { return XPRG_ERR_FAILED; }
 void SMoUPDIHV::Release() {}
 

@@ -5,10 +5,9 @@
 
 namespace SMoUPDIHV {
     bool Available();
-    bool ApprovedSignature(const uint8_t *signature);
     uint8_t Activate();
     void Release();
-#if defined(SMO_UPDI_HV_SIMULATION) || defined(SMO_HVPROG2_HARDWARE_TEST)
+#if defined(SMO_UPDI_HV_SIMULATION) || defined(SMO_HVPROG2_XPROG)
     uint32_t TimeUs();
 #endif
 }

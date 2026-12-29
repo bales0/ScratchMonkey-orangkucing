@@ -33,11 +33,10 @@ static uint8_t sReceiveError = XPRG_ERR_OK;
 static bool sOwnsTarget;
 static bool sSPIActive;
 static bool sHighVoltageActive;
-static bool sHighVoltageUsed;
 
 bool SMoTPI::Available()
 {
-#if (defined(SMO_TPI_SIMULATION) || defined(SMO_HVPROG2_HARDWARE_TEST)) && SMO_LAYOUT==SMO_LAYOUT_HVPROG2
+#if (defined(SMO_TPI_SIMULATION) || defined(SMO_HVPROG2_XPROG)) && SMO_LAYOUT==SMO_LAYOUT_HVPROG2
     return true;
 #else
     return false;
@@ -45,11 +44,6 @@ bool SMoTPI::Available()
 }
 
 bool SMoTPI::HighVoltageActive() { return sHighVoltageActive; }
-
-void SMoTPI::MarkHighVoltageUsed()
-{
-    if (Available()) sHighVoltageUsed = true;
-}
 
 //                                 B0x10pi00 x=rw, p=direct, i=postinc
 #define TPI_CMD_SLD                B00100000
@@ -177,12 +171,14 @@ static bool TPIEnableTarget(bool highVoltage)
 
     analogWrite(SMO_SVCC, 0);
     if (!SMoWaitVoltage(false)) return false;
+    // Discharge C8 (1 uF) through R9 (1 kOhm) and the asserted T1
+    // before allowing PROGRST to rise in LV, including after an MCU reset.
+    if (!highVoltage) delay(10);
     // TC7SZ125F is a logic buffer. Use a constant high input for VTG.
     analogWrite(SMO_SVCC, 255);
     if (!SMoWaitVoltage(true)) return false;
 
     if (highVoltage) {
-        SMoTPI::MarkHighVoltageUsed();
         digitalWrite(SMO_HVENABLE, HIGH);
         // Verify MAX662A settling on the board during hardware tests.
         delay(10);
@@ -262,9 +258,7 @@ WaitWhileNVMControllerBusy(void)
 uint16_t
 SMoTPI::EnterProgmode(uint8_t resetMode)
 {
-    // Once HV was used, GPIO alone cannot prove C8 is safe to release in LV.
-    if (!Available() || resetMode > SMO_XPRG_RESET_HV ||
-        (resetMode == SMO_XPRG_RESET_LV && sHighVoltageUsed)) {
+    if (!Available() || resetMode > SMO_XPRG_RESET_HV) {
         XPRG_Body[1] = XPRG_ERR_FAILED;
         return 2;
     }

@@ -85,9 +85,6 @@ loop()
         SMoCommand::SendResponse();
         return;
     }
-    if (command == CMD_ENTER_PROGMODE_PP || command == CMD_ENTER_PROGMODE_HVSP ||
-        command == CMD_ENTER_PROGMODE_HVSP_STK600)
-        SMoTPI::MarkHighVoltageUsed();
     switch (command) {
         //
         // General commands

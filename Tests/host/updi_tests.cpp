@@ -179,8 +179,8 @@ void updi_hv_tests()
         check(dispatch(enter)[2]==XPRG_ERR_ILLEGAL_PARAM && !target.hvPulses && !target.hvPowered,
               "UPDI HV entered without target");
         SelectHV();
-        check(dispatch({0x50,7,0x81,0x1e,0x96,0x51})[2]==XPRG_ERR_ILLEGAL_PARAM,
-              "UPDI HV accepted dedicated UPDI target");
+        check(dispatch({0x50,7,0x81,0x00,0x94,0x21})[2]==XPRG_ERR_ILLEGAL_PARAM,
+              "UPDI HV accepted invalid AVR signature");
         SelectHV();
         check(dispatch(auth)[2]==0, "UPDI HV target consent");
         check(dispatch({0x50,7,8,1})[2]==XPRG_ERR_ILLEGAL_PARAM &&
@@ -218,6 +218,16 @@ void updi_hv_tests()
         Clean();
         Select();
         check(dispatch(enter)[2]!=XPRG_ERR_OK && target.hvPulses==1,"UPDI LV fell back to HV");
+        Clean();
+    }
+
+    {
+        UPDIDevice target("updi-hv-tiny0");
+        target.Attach();
+        SelectHV();
+        check(dispatch({0x50,7,0x81,0x1e,0x91,0x23})[2]==0 && dispatch(enter)[2]==0 &&
+              target.hvPulses==1, "UPDI HV matched a second shared-pin target");
+        check(dispatch({0x50,2})[2]==0,"UPDI HV LEAVE for tinyAVR 0");
         Clean();
     }
 

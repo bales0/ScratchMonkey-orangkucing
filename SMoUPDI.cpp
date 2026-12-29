@@ -17,7 +17,7 @@
 
 bool SMoUPDI::Available()
 {
-#if defined(SMO_UPDI_SIMULATION) || defined(SMO_HVPROG2_HARDWARE_TEST)
+#if defined(SMO_UPDI_SIMULATION) || defined(SMO_HVPROG2_XPROG)
     return true;
 #else
     return false;
@@ -46,7 +46,7 @@ constexpr uint8_t kPageWrite = 1, kPageErase = 2, kPageEraseWrite = 3, kBufferCl
 constexpr uint8_t kChipErase = 5, kEepromErase = 6, kFuseWrite = 7;
 
 bool sOwnsTarget, sMega;
-#if defined(SMO_UPDI_HV_SIMULATION) || defined(SMO_HVPROG2_HARDWARE_TEST)
+#if defined(SMO_UPDI_HV_SIMULATION) || defined(SMO_HVPROG2_XPROG)
 bool sUsesHVAdapter;
 #endif
 uint8_t sError, sEepromPage;
@@ -281,9 +281,10 @@ bool NvmCommand(uint8_t command)
     return Store(kNvm, command) && NvmReady();
 }
 
-bool SetupGeometry(uint8_t *scratch)
+bool SetupGeometry(uint8_t *scratch, const uint8_t *hvSignature)
 {
-    if (!TransferBlock(kSignature, 2, scratch, nullptr)) return false;
+    if (!TransferBlock(kSignature, hvSignature ? 3 : 2, scratch, nullptr)) return false;
+    if (hvSignature && memcmp(scratch, hvSignature, 3)) return Fail(XPRG_ERR_ILLEGAL_PARAM);
     const uint8_t density = scratch[1];
     if (scratch[0] != 0x1e || density < (sMega ? 0x93 : 0x91) ||
         density > (sMega ? 0x96 : 0x95)) return Fail(XPRG_ERR_ILLEGAL_PARAM);
@@ -312,8 +313,9 @@ bool WaitStatus(uint8_t mask, uint8_t value)
     return Fail(XPRG_ERR_TIMEOUT);
 }
 
-bool Start(bool eraseToEnter, bool highVoltage)
+bool Start(bool eraseToEnter, const uint8_t *hvSignature)
 {
+    const bool highVoltage = hvSignature != nullptr;
     // PB0 at HV_PROG.1 never connects to PROGRST on the LV adapter.
     sOwnsTarget = true;
     digitalWrite(SMO_HVENABLE, LOW);
@@ -329,7 +331,7 @@ bool Start(bool eraseToEnter, bool highVoltage)
         analogWrite(SMO_SVCC, 255);
         if (!SMoWaitVoltage(true)) return Fail(XPRG_ERR_TIMEOUT);
     }
-#if defined(SMO_UPDI_HV_SIMULATION) || defined(SMO_HVPROG2_HARDWARE_TEST)
+#if defined(SMO_UPDI_HV_SIMULATION) || defined(SMO_HVPROG2_XPROG)
     else {
         sUsesHVAdapter = true;
         const uint8_t activated = SMoUPDIHV::Activate();
@@ -347,7 +349,7 @@ bool Start(bool eraseToEnter, bool highVoltage)
         Drive(false);
         delayMicroseconds(60);
     }
-#if defined(SMO_UPDI_HV_SIMULATION) || defined(SMO_HVPROG2_HARDWARE_TEST)
+#if defined(SMO_UPDI_HV_SIMULATION) || defined(SMO_HVPROG2_XPROG)
     else {
         // The falling edge releases UPDI reset. Four AVR clocks at
         // 7.3728 MHz leave PB0 low for about 0.54 us.
@@ -390,11 +392,7 @@ bool Start(bool eraseToEnter, bool highVoltage)
     }
     if (!Key("NVMProg ", 16) || !ResetTarget() || !WaitStatus(kNvmProg | kLocked, kNvmProg))
         return false;
-    if (highVoltage) {
-        if (!TransferBlock(kSignature, 3, scratch, nullptr)) return false;
-        if (!SMoUPDIHV::ApprovedSignature(scratch)) return Fail(XPRG_ERR_ILLEGAL_PARAM);
-    }
-    return SetupGeometry(scratch);
+    return SetupGeometry(scratch, hvSignature);
 }
 
 uint16_t PageSize(uint8_t type, uint32_t address, uint16_t count)
@@ -421,7 +419,7 @@ void SMoUPDI::Release()
     digitalWrite(SMO_HVRESET, HIGH);
     SMoStopClock();
     Drive(false);
-#if defined(SMO_UPDI_HV_SIMULATION) || defined(SMO_HVPROG2_HARDWARE_TEST)
+#if defined(SMO_UPDI_HV_SIMULATION) || defined(SMO_HVPROG2_XPROG)
     if (sUsesHVAdapter) SMoUPDIHV::Release();
     sUsesHVAdapter = false;
 #endif
@@ -429,14 +427,14 @@ void SMoUPDI::Release()
     sOwnsTarget = sNvmConfigured = false;
 }
 
-uint8_t SMoUPDI::Enter(bool eraseToEnter, bool highVoltage)
+uint8_t SMoUPDI::Enter(bool eraseToEnter, const uint8_t *hvSignature)
 {
-    if (!Available() || (highVoltage && (!SMoUPDIHV::Available() || eraseToEnter)))
+    if (!Available() || (hvSignature && (!SMoUPDIHV::Available() || eraseToEnter)))
         return XPRG_ERR_FAILED;
     // Let the PC transmitter finish any queued reply before entering the bit
     // engine. USART RX and Timer0 can each run in a single interrupt slot.
     Serial.flush();
-    if (Start(eraseToEnter, highVoltage)) return XPRG_ERR_OK;
+    if (Start(eraseToEnter, hvSignature)) return XPRG_ERR_OK;
     Release();
     return sError;
 }
@@ -551,7 +549,7 @@ uint8_t SMoUPDI::Erase(uint8_t type, uint32_t address)
 #else
 
 void SMoUPDI::Release() {}
-uint8_t SMoUPDI::Enter(bool, bool) { return XPRG_ERR_FAILED; }
+uint8_t SMoUPDI::Enter(bool, const uint8_t *) { return XPRG_ERR_FAILED; }
 uint8_t SMoUPDI::Leave() { return XPRG_ERR_FAILED; }
 uint8_t SMoUPDI::SetParam(uint8_t, uint16_t) { return XPRG_ERR_FAILED; }
 uint8_t SMoUPDI::Read(uint8_t, uint32_t, uint16_t, uint8_t *) { return XPRG_ERR_FAILED; }

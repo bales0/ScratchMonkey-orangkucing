@@ -552,8 +552,10 @@ def main():
                  ('-n',), False, 0, 0, None),
                 ('dedicated_pin', 'scratchmonkey_hvupdi', 'm4809', 'mega0',
                  ('-F', '-e'), False, 0, 0, None),
-                ('unapproved_shared_pin', 'scratchmonkey_hvupdi', 't202', 'tiny0',
-                 ('-F', '-e'), False, 0, 0, None),
+                ('second_shared_pin', 'scratchmonkey_hvupdi', 't202', 'tiny0',
+                 ('-U', 'signature:r:-:h'), True, 1, 0, None),
+                ('signature_mismatch', 'scratchmonkey_hvupdi', 't202', 'tiny1',
+                 ('-F', '-e'), False, 1, 0, None),
                 ('no_lv_fallback', 'scratchmonkey_updi', 't1616', 'tiny1',
                  ('-U', 'signature:r:-:h'), False, 0, 0, None),
             ):
@@ -564,13 +566,14 @@ def main():
                 packets = [event[1] for event in events if event[0] == 'request']
                 assert exercise.simulator.hv_pulses == pulses and exercise.simulator.commit_count == erases
                 assert not any(p.startswith(('02', '10', '20', '30', '50070801')) for p in packets)
-                if name in ('dedicated_pin', 'unapproved_shared_pin'):
+                if name == 'dedicated_pin':
                     assert not any(p.startswith(('50', '51')) for p in packets), packets
                 elif name == 'no_lv_fallback':
                     assert packets.count('50070700') == 1 and '50070701' not in packets, packets
                 else:
                     assert packets.index('5080') < packets.index('5103') < packets.index('50070701')
-                    assert packets.index('50070701') < packets.index('5007811e9421') < packets.index('5001')
+                    signature = '1e9123' if part == 't202' else '1e9421'
+                    assert packets.index('50070701') < packets.index('500781' + signature) < packets.index('5001')
                     assert packets.count('5001') == 1, packets
                     assert packets.count('50030100000000') == erases, packets
             print('PASS explicit UPDI HV: real AVRDUDE, one modeled pulse, locked/unsupported targets and lost ACK')

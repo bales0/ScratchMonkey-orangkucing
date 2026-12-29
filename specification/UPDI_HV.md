@@ -59,7 +59,10 @@ PD3 a uvolněným T1 obvod impulz samostatně neukončí.
 ## Firmware a AVRDUDE
 
 Profil `scratchmonkey_hvupdi` používá stávající příkazy
-XPROG a model ATtiny1616 se signaturou `1E 94 21`.
+XPROG. AVRDUDE vybírá cíle s 12V aktivací na sdíleném
+pinu UPDI a s podporovanou paměťovou geometrií. Firmware ověřuje
+NVMCTRL v0 a porovnává skutečnou signaturu se třemi bajty
+vybraného cíle. Integrační modely zahrnují ATtiny1616 a ATtiny202.
 Parametry 07 a 81 připraví relaci. Výstupy přepíná až `ENTER`.
 
 1. Firmware uvolní PB0, vypne VTG a drží PROGRST stažený
@@ -81,8 +84,8 @@ a PC1 je uvolněný.
 
 `run_tests.py --updi-hv-simulation` zapíná digitální model.
 Model ověřuje pořadí spínání, načasování povelů a odpověď
-cíle. Sestavení ATmega32 s `SMO_HVPROG2_HARDWARE_TEST`
-povoluje fyzický režim. Timer2 nastaví porovnání po přibližně
+cíle. Výchozí sestavení ATmega32 povoluje režim. Timer2
+nastaví porovnání po přibližně
 500 µs. Obsluha porovnání znovu sepne T1. Pokud hlavní kód
 nezaznamená ukončení do 750 µs, sám sepne T1 a vrátí timeout.
 Při úplném zastavení řadiče nebo dlouhodobém zákazu přerušení

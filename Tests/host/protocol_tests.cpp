@@ -507,6 +507,9 @@ static void tpi_tests() {
             check(power<enable && enable<unclamp && (*unclamp)[2]-(*enable)[2]>=10,
                   "HV released reset before pump settling");
         } else {
+            const auto clamp=at(10,HIGH);
+            check(clamp<unclamp && (*unclamp)[2]-(*clamp)[2]>=10,
+                  "LV released PROGRST before C8 discharge time");
             const auto assertLow=std::find_if(unclamp+1,pinEvents.end(),[](const auto &row) {
                 return row[0]==10 && row[1]==HIGH;
             });
@@ -539,10 +542,13 @@ static void tpi_tests() {
                    (row[0]==10 && row[1]==LOW && &row>=&pinEvents[shutdown]);
         }),"TPI raised HV in LV or released clamp during shutdown");
         if(voltage) {
-            const auto transfers=SPI.transfers;
-            const auto pins=mockPins;
-            check(tpi_enter(0)[2]==XPRG_ERR_FAILED && SPI.transfers==transfers &&
-                  target_pins_equal(pins),"TPI LV reopened after possible residual 12 V");
+            mockPinWriteHook=[&](int pin, int value) { pinEvents.push_back({uint32_t(pin),uint32_t(value),mockTime}); };
+            pinEvents.clear();
+            check(tpi_enter(0)[2]==XPRG_ERR_OK,"TPI LV did not reopen after HV");
+            check(!mockPins[11] && (*at(10,LOW))[2]-(*at(10,HIGH))[2]>=10,
+                  "HV to LV transition did not hold clamp during discharge");
+            mockPinWriteHook={};
+            check(request({CMD_XPROG,XPRG_CMD_LEAVE_PROGMODE})[2]==0,"TPI LV LEAVE after HV");
             clean();
         }
     }
@@ -573,13 +579,14 @@ static void tpi_tests() {
         mockTime+=SMoSession::kIdleTimeout+1;
         loop();
         clean();
-        check(!SMoCommand::gProgrammingMode && tpi_enter(0)[2]==XPRG_ERR_FAILED,
-              "TPI HV expiry retained session or permitted LV");
+        check(!SMoCommand::gProgrammingMode && tpi_enter(0)[2]==XPRG_ERR_OK,
+              "TPI LV failed to open after HV expiry");
+        check(request({CMD_XPROG,XPRG_CMD_LEAVE_PROGMODE})[2]==0,"TPI LV LEAVE after HV expiry");
         check(tpi_enter(1)[2]==0,"TPI HV restart after lease");
         check(dispatch({CMD_SIGN_ON})[1]==0,"TPI reconnect sign-on");
         clean();
     }
-    std::cout<<"PASS TPI LV/HV GPIO, ADC, C8 inhibit, 4/5/9/10/20/40 write sizes, fuse/readback, identity, bounded retries, NVM timeout, parity/stop and recovery\n";
+    std::cout<<"PASS TPI LV/HV GPIO, ADC, C8 discharge delay, 4/5/9/10/20/40 write sizes, fuse/readback, identity, bounded retries, NVM timeout, parity/stop and recovery\n";
 }
 
 static void xprog_contract_tests() {

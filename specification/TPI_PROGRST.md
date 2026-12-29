@@ -1,9 +1,7 @@
 # TPI LV/HV přes PROGRST na HVprog2 rev. 1.4
 
-A4 ověřuje obě varianty v nativním modelu ATmega32. Pro fyzické testy
-je zpřístupní sestavení s `SMO_HVPROG2_HARDWARE_TEST`. Příznak
-simulace při překladu pro AVR zastaví překlad. Piny a časy níže jsou
-podklad pro přejímku.
+Výchozí sestavení ATmega32 zpřístupňuje obě varianty. Piny a časy
+níže jsou podkladem pro fyzickou přejímku.
 
 Použij zapojení větve JP2 z [TPI adaptéru](TPI.jpg) pro oba režimy.
 Čísla jsou elektrické kontakty ze [schématu HVprog2](HVprog2.jpg).
@@ -43,18 +41,23 @@ Tento ADC sleduje VTG. Napětí na PROGRST přímým vstupem neměří.
 - **LEAVE, chyba nebo ztráta HV relace** vypnou zdroj, stáhnou RESET,
   zastaví SPI, uvolní datové piny a vypnou VTG. Aktivní TPI HV má
   30s limit nečinnosti. TPI LV limit pro HV neobnovuje.
-- **HV → LV** zůstává od prvního použití HV v modelu zablokovaný.
-  Krátká čekací doba ani reset řídicího MCU nejsou důkaz vybití C8.
-  Výchozí simulovaný stav předpokládá kvalifikovaný studený start.
+- **HV → LV** používá pevnou 10ms prodlevu před prvním uvolněním
+  PROGRST. MAX662A je vypnutý a T1 drží PROGRST u země. Prodleva
+  platí při každém TPI LV vstupu, takže funguje i po resetu
+  řadiče. R9 (1 kΩ) a C8 (1 µF) dávají při sepnutém T1 nominální
+  časovou konstantu přibližně 1 ms. Vnitřní vypínací cesta
+  MAX662A k VCC vybíjení nad VCC pomáhá. Datasheet uvádí typicky
+  13 ms pro pokles v jeho vlastním zapojení. Skutečné napětí
+  a případné odchylky osazení ověř na desce.
 
 Před aktivací na desce ověř pin 1, kontinuitu a oddělení PB4 od RESET.
 Při samostatně schválené přejímce použij nejprve bezpečnou zátěž bez MCU.
 Změř současně PROGRST, VTG, PD3 a TPI hodiny při startu, LEAVE, ztrátě
 linky a resetu řadiče. Ověř napětí na RESET v LV nad požadovaným prahem,
-skutečnou dobu nad prahem, průběh 12 V v HV a dobu poklesu napětí C8 po
-vypnutí při nejmenším zatížení. Až podle těchto průběhů lze určit
-bezpečné časování a podmínku opětovného vstupu LV. Fyzické výsledky A4
-zatím nejsou k dispozici.
+skutečnou dobu nad prahem, průběh 12 V v HV a dobu poklesu napětí
+C8 po vypnutí při nejmenším zatížení. Při HV → LV zkontroluj
+PROGRST po uvolnění T1 na konci ochranné prodlevy. Fyzické
+výsledky zatím nejsou k dispozici.
 
 [Microchip ATtiny4/5/9/10, §15.3.1 a tabulky 17-4/17-9](https://www.microchip.com/bin/mchp/product-ds.ATtiny10.pdf)
 · [MAX662A](https://www.analog.com/media/en/technical-documentation/data-sheets/MAX662A.pdf)

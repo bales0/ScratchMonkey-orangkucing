@@ -4,13 +4,13 @@ Firmware pro HVprog2 a integrovaný AVRDUDE musí používat stejnou verzi
 kontraktu. Identifikace programátoru zůstává STK500_2. Profily ISP, HVSP
 a HVPP zůstávají standardní a neposílají tento dotaz.
 
-| Profil AVRDUDE | Režim | Dostupnost v A6 |
+| Profil AVRDUDE | Režim | Dostupnost |
 |---|---|---|
 | `scratchmonkey_pdi` | PDI, bez 12 V | Firmware hlásí schopnost 0x01 a povolí ENTER. |
-| `scratchmonkey_tpi` | TPI LV | Dostupný jen v nativním modelu s potvrzeným bitem 1. |
-| `scratchmonkey_hvtpi` | TPI HV | Dostupný jen v nativním modelu s potvrzeným bitem 2. |
-| `scratchmonkey_updi` | UPDI LV | Dostupný v nativním modelu s potvrzeným bitem 3 a NVMCTRL v0. |
-| `scratchmonkey_hvupdi` | UPDI HV | Nativní model adaptéru s bitem 4, pouze definice `t1616`. |
+| `scratchmonkey_tpi` | TPI LV | Bit 1. |
+| `scratchmonkey_hvtpi` | TPI HV | Bit 2. |
+| `scratchmonkey_updi` | UPDI LV | Bit 3, NVMCTRL v0. |
+| `scratchmonkey_hvupdi` | UPDI HV | Bit 4, aktivace 12 V na sdíleném UPDI, NVMCTRL v0. |
 
 ## Rámec a odpovědi
 
@@ -30,7 +30,7 @@ přenášejí se big-endian. Délka dat READ/WRITE je 1 až 256 B.
 | WRITE | `50 04 type flags addr[4] len[2] data[len]` | `50 04 status` |
 
 Maska schopností používá bit 0 PDI, bit 1 TPI LV, bit 2 TPI HV, bit 3
-UPDI LV a bit 4 UPDI HV. Build pro ATmega32 hlásí pouze bit 0.
+UPDI LV a bit 4 UPDI HV. Výchozí sestavení HVprog2 hlásí masku 1F.
 Nativní model TPI hlásí masku 07, samostatný model UPDI LV masku 09
 a model UPDI LV/HV masku 19. AVRDUDE vyžaduje
 správný opcode, subcommand, délku, status, značku SM a verzi 2. Stará verze,
@@ -39,8 +39,7 @@ Příkaz SETMODE používá 00 PDI, 02 TPI, 03 UPDI. 01 JTAG zůstává vyhrazen
 pro jiné programátory.
 
 Stavy XPROG jsou 00 OK, 01 FAILED, 02 COLLISION, 03 TIMEOUT,
-04 ILLEGAL_PARAM, 05 LOCKED, 06 CRC. Build pro ATmega32 odmítne i platný požadavek o ENTER TPI nebo UPDI
-stavem 01. Neúplná volba vrátí 04. Odmítnutý
+04 ILLEGAL_PARAM, 05 LOCKED, 06 CRC. Neúplná volba vrátí 04. Odmítnutý
 SETMODE vrací standardní STK500v2 status CMD_FAILED (C0).
 
 ## Parametry
@@ -53,9 +52,9 @@ SETMODE vrací standardní STK500v2 status CMD_FAILED (C0).
 | 05 | FLPAGESIZE | 2 B počet bajtů, big-endian | po ENTER, před stránkovým zápisem Flash |
 | 06 | NVMCMD_ADDRX UPDI | 2 B adresa, big-endian | po ENTER UPDI, pro NVMCTRL v0 adresa 1000 |
 | 07 | 12V_UPDI_ACTIVATION | 00 LV, 01 HV | po SETMODE UPDI a před ENTER |
-| 08 | CHIP_ERASE_TO_ENTER | 00 zrušení, 01 jednorázové povolení | 01 pouze v modelu po volbě UPDI LV, před ENTER |
+| 08 | CHIP_ERASE_TO_ENTER | 00 zrušení, 01 jednorázové povolení | 01 po volbě UPDI LV, před ENTER |
 | 80 | ScratchMonkey TPI reset | 00 LV, 01 HV | po SETMODE TPI a před ENTER |
-| 81 | ScratchMonkey UPDI HV signatura | 3 B signatury, v A6 `1E 94 21` | po `50 07 07 01`, před ENTER HV |
+| 81 | ScratchMonkey UPDI HV signatura | 3 B signatury zvolené definice AVR | po `50 07 07 01`, před ENTER HV |
 
 Privátní subcommand 80 dotazu na schopnosti a parametr 80 v SET_PARAM
 jsou v různých polích. Číslo 05 je standardní XPROG parametr z upstreamu.
@@ -87,10 +86,10 @@ AVRDUDE po ztrátě potvrzení hlásí chybu. Po úspěchu otevře běžnou rela
 a ověří signaturu. Zamčený čip dovoluje ověřit SIB, signaturu až po
 úspěšném explicitním odemčení.
 
-V modelu UPDI HV platí volba signatury jen pro právě připravenou relaci.
-Spotřebuje se před ENTER. Signatura ve zprávě deklaruje cílový typ.
-Model sleduje VTG, vybírá větev přes PC1 a řídí impulz na PROGRST. Skutečná signatura
-se následně kontroluje přes UPDI. LV parametr 08 = 01
+V režimu UPDI HV platí deklarovaná signatura jen pro právě připravenou
+relaci. Spotřebuje se při ENTER. Firmware sleduje VTG, vybírá větev
+přes PC1 a řídí impulz na PROGRST. Signaturu přečtenou přes UPDI musí
+shodně potvrdit všechny tři bajty před zpřístupněním paměti. Parametr 08 = 01
 se s UPDI HV odmítá. AVRDUDE po zamčeném cíli nebo po ztrátě potvrzení
 ENTER relaci ukončí bez dalšího impulzu. Následný čipový ERASE u už
 aktivního NVMCTRL v0 může pokračovat v téže relaci.

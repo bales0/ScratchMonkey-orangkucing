@@ -214,7 +214,7 @@ MOSI_TRISTATE(void)
 
 ISR(TIMER_COMP_vect)
 {
-#ifdef SMO_HVPROG2_HARDWARE_TEST
+#ifdef SMO_HVPROG2_XPROG
     // UPDI HV owns Timer2 at /32 only during the activation pulse.
     // PDI uses /8, so the two compare interrupt uses are exclusive.
     if (TCCR2 == (_BV(WGM21) | _BV(CS21) | _BV(CS20))) {

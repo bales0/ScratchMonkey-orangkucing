@@ -41,22 +41,14 @@ standard pinout: PB0..7 = 0..7, PD0..7 = 8..15, PC0..7 = 16..23,
 PA0..7 = 24..31. Source filtering includes SMo*.cpp and the generated
 ScratchMonkey.ino.cpp translation unit; Tools and Tests are excluded.
 
-For bench tests with TPI LV/HV and UPDI LV/HV enabled, explicitly set the
-hardware-test flag while building the same ATmega32 environment.
-
-```powershell
-$env:PLATFORMIO_BUILD_FLAGS = '-DSMO_HVPROG2_HARDWARE_TEST'
-$env:PLATFORMIO_BUILD_DIR = '.pio/build-hvprog2-hw-test'
-pio run -e hvprog2
-Remove-Item Env:PLATFORMIO_BUILD_FLAGS,Env:PLATFORMIO_BUILD_DIR
-```
-
+The default ATmega32 build includes TPI LV/HV and UPDI LV/HV.
 Use the matching AVRDUDE binary and configuration. Select
 `scratchmonkey_tpi`, `scratchmonkey_hvtpi`, `scratchmonkey_updi`, or
-`scratchmonkey_hvupdi` explicitly. UPDI HV currently accepts ATtiny1616.
+`scratchmonkey_hvupdi` explicitly. UPDI HV supports the shared-pin 12 V
+activation variant with the supported UPDI NVM layout.
 The [TPI](specification/TPI_PROGRST.md) and [UPDI HV](specification/UPDI_HV.md)
 instructions describe the separate adapters and measurements for each mode.
-Run TPI LV after a cold power cycle following use of PROGRST HV.
+TPI LV holds PROGRST clamped for 10 ms before using the low-voltage path.
 
 If the Windows console reports UnicodeEncodeError, set this in that terminal:
 
