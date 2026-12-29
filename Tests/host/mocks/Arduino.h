@@ -1,4 +1,5 @@
 #pragma once
+#define SMO_HOST_MOCK 1
 #include <cstdint>
 #include <cstddef>
 #include <deque>
@@ -7,6 +8,22 @@
 #include <cstring>
 #include <utility>
 #include <functional>
+uint8_t mockUPDITick();
+bool mockUPDIHigh();
+void mockUPDIDrive(bool low);
+void mockUPDIBeginTiming();
+void mockUPDIEndTiming();
+void mockUPDIServiceInterrupt();
+enum {
+    SMO_UPDI_HV_ADAPTER=1, SMO_UPDI_HV_OFF=2, SMO_UPDI_HV_READY=4,
+    SMO_UPDI_HV_DONE=8, SMO_UPDI_HV_SAFE=16, SMO_UPDI_HV_FAULT=32,
+};
+uint32_t mockUPDIHVMicros();
+uint8_t mockUPDIHVStatus();
+bool mockUPDIHVPower(bool on);
+bool mockUPDIHVTrigger();
+bool mockUPDIHVConnectData();
+void mockUPDIHVAbort();
 #define B00100000 0b00100000
 #define B01100000 0b01100000
 #define B01101000 0b01101000
@@ -76,18 +93,22 @@ inline unsigned mockGPIO=0;
 inline bool mockPinTraceEnabled=false;
 inline std::vector<std::pair<int,int>> mockPinWrites;
 inline int mockADC=-1;
+inline uint32_t mockMicroseconds=0;
+inline std::function<void(int,int)> mockPinWriteHook;
 inline uint32_t millis() { uint32_t now=mockTime; mockTime+=mockTick; return now; }
 inline void delay(unsigned long ms) { mockTime+=ms; }
-inline void delayMicroseconds(unsigned int) {}
+inline void delayMicroseconds(unsigned int us) { mockMicroseconds+=us; }
 inline void pinMode(int pin, int mode) { ++mockGPIO; mockPinModes.at(pin)=mode; }
 inline void digitalWrite(int pin, int value) {
     ++mockGPIO;
     mockPins.at(pin)=value;
+    if(mockPinWriteHook) mockPinWriteHook(pin,value);
     if(mockPinTraceEnabled) mockPinWrites.emplace_back(pin,value);
 }
 inline void analogWrite(int pin, int value) {
     ++mockGPIO;
     mockPins.at(pin)=value;
+    if(mockPinWriteHook) mockPinWriteHook(pin,value);
     if(mockPinTraceEnabled) mockPinWrites.emplace_back(pin,value);
 }
 inline int digitalRead(int pin) { return mockDigitalReadHook ? mockDigitalReadHook(pin) : mockPins.at(pin); }
@@ -98,6 +119,7 @@ struct SerialMock {
     std::deque<uint8_t> input;
     std::vector<uint8_t> output;
     void begin(unsigned long) {}
+    void flush() {}
     int available() { return !input.empty(); }
     int read() { int b=input.front(); input.pop_front(); return b; }
     size_t write(uint8_t b) {

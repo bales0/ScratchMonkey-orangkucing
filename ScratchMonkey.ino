@@ -36,6 +36,7 @@
 #include "SMoHVSP.h"
 #include "SMoHVPP.h"
 #include "SMoXPROG.h"
+#include "SMoTPI.h"
 #include "SMoSafety.h"
 #include "SMoSession.h"
 
@@ -84,11 +85,15 @@ loop()
         SMoCommand::SendResponse();
         return;
     }
+    if (command == CMD_ENTER_PROGMODE_PP || command == CMD_ENTER_PROGMODE_HVSP ||
+        command == CMD_ENTER_PROGMODE_HVSP_STK600)
+        SMoTPI::MarkHighVoltageUsed();
     switch (command) {
         //
         // General commands
         //
     case CMD_SIGN_ON:
+        SMoXPROG::OnSignOn();
         SMoGeneral::SignOn();
         break;
     case CMD_SET_PARAMETER:

@@ -5,6 +5,9 @@
 #include "SMoXPROG.h"
 #include "SMoPDI.h"
 #include "SMoTPI.h"
+#include "SMoUPDI.h"
+#include "SMoUPDIHV.h"
+#include "updi_device.h"
 #include "SMoISP.h"
 #include "SMoHVPP.h"
 #include "SMoHVSP.h"
@@ -25,6 +28,8 @@ std::vector<uint8_t> request(std::vector<uint8_t>);
 void mode(uint8_t);
 void loop();
 void setup();
+void updi_tests();
+void updi_hv_tests();
 
 static std::vector<uint8_t> wire(const std::vector<uint8_t> &values, unsigned idle=0,
                                  bool badParity=false, bool badStop=false) {
@@ -46,7 +51,7 @@ static void receive(std::vector<uint8_t> bytes) {
     SPI.receive.assign(bytes.begin(),bytes.end());
 }
 
-static std::vector<uint8_t> dispatch(std::vector<uint8_t> body) {
+std::vector<uint8_t> dispatch(std::vector<uint8_t> body) {
     const auto packet=frame(body);
     Serial.input.assign(packet.begin(),packet.end());
     Serial.output.clear();
@@ -127,6 +132,9 @@ struct PDIDevice {
             for(uint16_t i=0;i<pageSize;++i) memory[base+i]=0xFF;
             buffer.clear(); erases.push_back(nvmCommand); return;
         }
+        if((nvmCommand==0x26 || nvmCommand==0x36) && a==nvmBase+11 && value==1) {
+            buffer.clear(); return;
+        }
         if(nvmCommand==0x40 && a==nvmBase+11) {
             for(auto &entry:memory)
                 if(entry.first>=0x800000 && entry.first<0x8E0000) entry.second=0xFF;
@@ -158,7 +166,6 @@ struct PDIDevice {
                 if(pending==0x55) write(address,value);
                 else if(pending==0x64) write(pointer++,value);
                 else if(pending==0xA0) repeat=uint16_t(value)+1;
-                else if(pending==0xC1 && value==0x59) buffer.clear(); // reset key
                 if(!--needed) pending=0;
             }
             return;
@@ -182,21 +189,27 @@ static void pdi_enter(PDIDevice &device,bool pageParameter=true) {
     device.attach();
     mode(XPRG_MODE_PDI);
     check(request({CMD_XPROG,XPRG_CMD_ENTER_PROGMODE})[2]==0,"PDI enter");
-    check(request({CMD_XPROG,XPRG_CMD_SET_PARAM,XPRG_PARAM_NVMBASE,1,0,1,0xC0})[2]==0,"PDI base");
+    check(request({CMD_XPROG,XPRG_CMD_SET_PARAM,XPRG_PARAM_NVMBASE,1,0,1,0xC0})[2]==0 &&
+          SMoXPROG::XPRGParam.NVMBase==0x010001C0,"PDI base");
     if(pageParameter)
-        check(request({CMD_XPROG,XPRG_CMD_SET_PARAM,XPRG_PARAM_FLASHPAGESIZE,
+        check(request({CMD_XPROG,XPRG_CMD_SET_PARAM,XPRG_PARAM_FLPAGESIZE,
                        uint8_t(device.pageSize>>8),uint8_t(device.pageSize)})[2]==0,"PDI page size");
     check(request({CMD_XPROG,XPRG_CMD_SET_PARAM,XPRG_PARAM_EEPPAGESIZE,
                    uint8_t(device.pageSize>>8),uint8_t(device.pageSize)})[2]==0,"PDI EEPROM size");
 }
 
-static std::vector<uint8_t> pdi_write(uint8_t type,uint8_t flags,uint32_t address,
+static std::vector<uint8_t> write_packet(uint8_t type,uint8_t flags,uint32_t address,
                                      const std::vector<uint8_t> &data) {
     std::vector<uint8_t> body={CMD_XPROG,XPRG_CMD_WRITE_MEM,type,flags,
         uint8_t(address>>24),uint8_t(address>>16),uint8_t(address>>8),uint8_t(address),
         uint8_t(data.size()>>8),uint8_t(data.size())};
     body.insert(body.end(),data.begin(),data.end());
-    return request(body);
+    return body;
+}
+
+static std::vector<uint8_t> pdi_write(uint8_t type,uint8_t flags,uint32_t address,
+                                     const std::vector<uint8_t> &data) {
+    return request(write_packet(type,flags,address,data));
 }
 
 static void pdi_tests() {
@@ -246,13 +259,48 @@ static void pdi_tests() {
     }
     {
         PDIDevice device;
-        pdi_enter(device,false); // legacy clients omit FLASHPAGESIZE
-        check(pdi_write(1,0,0x00800000,std::vector<uint8_t>(256,0x12))[2]==0,"legacy page buffer load");
-        check(device.commits.empty(),"legacy intermediate fragment was committed");
-        check(pdi_write(1,2,0x00800100,std::vector<uint8_t>(256,0x34))[2]==0,"legacy final fragment");
-        check(device.commits.size()==1 && device.read(0x00800000)==0x12 &&
-              device.read(0x008001FF)==0x34,"legacy 512B page commit/data");
-        check(request({CMD_XPROG,XPRG_CMD_LEAVE_PROGMODE})[2]==0,"legacy PDI leave");
+        pdi_enter(device,false);
+        const auto transfers=SPI.transfers;
+        check(pdi_write(1,0,0x00800000,std::vector<uint8_t>(256,0x12))[2]==XPRG_ERR_FAILED,
+              "fragment accepted without Flash page size");
+        check(SPI.transfers==transfers,"rejected fragment touched SPI");
+        check(request({CMD_XPROG,XPRG_CMD_SET_PARAM,XPRG_PARAM_FLPAGESIZE,2,0})[2]==0,
+              "PDI Flash page size after ENTER");
+        check(pdi_write(1,0,0x00800000,std::vector<uint8_t>(256,0x12))[2]==0,"PDI pending write");
+        const auto pendingTransfers=SPI.transfers;
+        check(request({CMD_XPROG,XPRG_CMD_SET_PARAM,XPRG_PARAM_FLPAGESIZE,1,0})[2]==
+              XPRG_ERR_ILLEGAL_PARAM,"changed page size during pending write");
+        check(request({CMD_XPROG,XPRG_CMD_ERASE,XPRG_ERASE_CHIP,0,0,0,0})[2]==XPRG_ERR_FAILED,
+              "erased target during pending write");
+        check(SPI.transfers==pendingTransfers && device.commits.empty() && device.erases.empty(),
+              "rejected mutation touched target");
+        check(pdi_write(1,2,0x00800200,{0x34,0x56})[2]==XPRG_ERR_ILLEGAL_PARAM,
+              "unrelated page accepted as continuation");
+        check(!SPI.active && device.commits.empty() && !device.buffer.empty(),
+              "wrong continuation committed or failed to leave programming mode");
+        check(!SMoXPROG::XPRGParam.NVMBase && !SMoXPROG::XPRGParam.FlashPageSize &&
+              !SMoXPROG::XPRGParam.EEPageSize,"PDI abort retained NVM parameters");
+        pdi_enter(device);
+        check(!device.buffer.empty(),"model cleared the aborted buffer implicitly");
+        check(pdi_write(1,2,0x00800200,{0x34,0x56})[2]==0,"fresh page after abort");
+        check(device.commits==std::vector<uint32_t>{0x00800200} && device.read(0x00800200)==0x34 &&
+              device.read(0x00800202)==0xff && device.read(0x00800000)==0xff,
+              "new session committed bytes left in the volatile buffer");
+        check(request({CMD_XPROG,XPRG_CMD_LEAVE_PROGMODE})[2]==0,"PDI leave after stale-buffer recovery");
+    }
+    {
+        PDIDevice device;
+        pdi_enter(device);
+        check(pdi_write(1,0,0x00800000,std::vector<uint8_t>(256,0x12))[2]==0,
+              "PDI unfinished write before host loss");
+        check(dispatch({CMD_SIGN_ON})[1]==0 && !SPI.active && !mockTCCR2 &&
+              !SMoXPROG::XPRGParam.NVMBase && device.commits.empty(),
+              "reconnect retained active PDI or committed interrupted page");
+        pdi_enter(device);
+        check(pdi_write(1,2,0x00800000,{0x34,0x56})[2]==0 &&
+              device.read(0x00800000)==0x34 && device.read(0x00800002)==0xff &&
+              device.commits.size()==1,"reconnect used bytes from the old host");
+        check(request({CMD_XPROG,XPRG_CMD_LEAVE_PROGMODE})[2]==0,"PDI leave after reconnect");
     }
     {
         PDIDevice device;
@@ -289,8 +337,16 @@ static void pdi_tests() {
         device.badParity=false;
         pdi_enter(device);
         check(request({CMD_XPROG,XPRG_CMD_READ_MEM,1,0,0x80,0,0,0,1})[2]==0,"PDI recovery after parity error");
+        for (uint8_t protocol : {XPRG_MODE_PDI,XPRG_MODE_TPI,XPRG_MODE_UPDI}) {
+            check(request({CMD_XPROG_SETMODE,protocol})[1]==STATUS_CMD_FAILED &&
+                  SPI.active && mockTCCR2,"active PDI changed protocol before LEAVE");
+        }
+        check(request({CMD_XPROG,XPRG_CMD_ENTER_PROGMODE})[2]==XPRG_ERR_FAILED && SPI.active,
+              "repeated ENTER changed active PDI");
+        check(request({CMD_XPROG,XPRG_CMD_LEAVE_PROGMODE})[2]==0,"PDI leave before mode change");
         mode(XPRG_MODE_TPI);
-        check(!SPI.active && !mockTCCR2,"PDI to TPI mode did not release peripherals");
+        check(!SPI.active && !mockTCCR2,"PDI LEAVE left peripherals active");
+        check(request({CMD_XPROG,XPRG_CMD_LEAVE_PROGMODE})[2]==0,"staged TPI leave");
     }
     std::cout<<"PASS real PDI SPI/NVM model: 32/64/128/256/512B pages, one commit, partial/repeated/EEPROM/boot writes, disconnect/parity/reopen\n";
 }
@@ -396,11 +452,67 @@ struct TPIDevice {
     }
 };
 
+static std::vector<uint8_t> tpi_enter(uint8_t voltage) {
+    mode(XPRG_MODE_TPI);
+    check(request({CMD_XPROG,XPRG_CMD_SET_PARAM,SMO_XPRG_PARAM_TPI_RESET,voltage})[2]==0,
+          "TPI reset parameter");
+    return request({CMD_XPROG,XPRG_CMD_ENTER_PROGMODE});
+}
+
 static void tpi_tests() {
-    for(uint8_t signature: {0x8F,0x90,0x91,0x92}) {
+    if (!SMoTPI::Available()) return;
+    const auto clean = [] {
+        check(!mockPins[11] && mockPins[10]==HIGH && !mockPins[13] && !SPI.active &&
+              mockPinModes[MOSI]==INPUT && mockPinModes[SCK]==INPUT && mockPinModes[SS]==INPUT,
+              "TPI cleanup leaked HV, VTG or SPI ownership");
+    };
+    for(int adc : {0, 820}) {
+        mockADC=adc;
+        check(tpi_enter(0)[2]==XPRG_ERR_TIMEOUT,"TPI ADC failure accepted");
+        clean();
+    }
+    mockADC=-1;
+    for(uint8_t voltage : {0,1}) for(uint8_t signature : {0x8F,0x90,0x91,0x92}) {
         TPIDevice device; device.signature=signature; device.attach();
-        mode(XPRG_MODE_TPI);
-        check(request({CMD_XPROG,XPRG_CMD_ENTER_PROGMODE})[2]==0,"TPI identity/NVM activation");
+        std::vector<std::array<uint32_t,3>> pinEvents;
+        mockPinWriteHook=[&](int pin, int value) { pinEvents.push_back({uint32_t(pin),uint32_t(value),mockTime}); };
+        unsigned firstClocks=0;
+        const auto startUs=mockMicroseconds;
+        SPI.observeTransfer=[&](uint8_t value) {
+            if(firstClocks++ >= 2) return;
+            check(value==0xff && mockPins[MOSI]==HIGH && mockPinModes[SS]==OUTPUT &&
+                  mockPins[SS]==HIGH && mockPins[13]==255 && mockMicroseconds-startUs>=2,
+                  "TPI missing idle data, guard time or master SS");
+            check(mockPins[10]==!voltage && mockPins[11]==voltage,"TPI clocks before reset entry");
+        };
+        check(tpi_enter(voltage)[2]==0,"TPI identity/NVM activation");
+        check(firstClocks>=2 && SMoXPROG::HighVoltageActive()==bool(voltage),"wrong active TPI HV state");
+        SPI.observeTransfer={};
+        const auto initialTransfers=SPI.transfers;
+        check(pdi_write(1,2,0x10000,{0x12,0x34})[2]==XPRG_ERR_FAILED &&
+              request({CMD_XPROG,XPRG_CMD_READ_MEM,1,0,0,0xff,0xff,0,2})[2]==XPRG_ERR_FAILED &&
+              SPI.transfers==initialTransfers,"TPI truncated an address or accessed out-of-range data");
+        const auto at=[&](uint8_t pin, uint8_t value) {
+            const auto event=std::find_if(pinEvents.begin(),pinEvents.end(),[&](const auto &row) {
+                return row[0]==pin && row[1]==value;
+            });
+            check(event!=pinEvents.end(),"missing TPI GPIO transition");
+            return event;
+        };
+        const auto power=at(13,255);
+        const auto unclamp=at(10,LOW);
+        check(power<unclamp,"released reset before target power");
+        if(voltage) {
+            const auto enable=at(11,HIGH);
+            check(power<enable && enable<unclamp && (*unclamp)[2]-(*enable)[2]>=10,
+                  "HV released reset before pump settling");
+        } else {
+            const auto assertLow=std::find_if(unclamp+1,pinEvents.end(),[](const auto &row) {
+                return row[0]==10 && row[1]==HIGH;
+            });
+            check(assertLow!=pinEvents.end() && (*assertLow)[2]-(*unclamp)[2]>=128,
+                  "LV did not wait for tTOUT");
+        }
         check(device.guard==0,"TPI guard register must contain all three GT bits");
         check(pdi_write(1,2,0x4000,{0x12,0x34,0x56})[2]==0,"TPI Flash write");
         check(device.memory[0x4000]==0x12 && device.memory[0x4002]==0x56 && device.memory[0x4003]==0xFF,"TPI data/padding");
@@ -414,26 +526,125 @@ static void tpi_tests() {
         check(pdi_write(4,2,0x3F40,{0xFD})[2]==0 && device.memory[0x3F40]==0xFD,"TPI fuse reprogram after erase");
         check(request({CMD_XPROG,XPRG_CMD_ERASE,XPRG_ERASE_CHIP,0,0,0x40,0})[2]==0,"TPI chip erase");
         check(device.memory[0x4000]==0xFF && device.memory[0x3F40]==0xFD && device.erases==2,"TPI chip erase range");
-        check(request({CMD_XPROG,XPRG_CMD_LEAVE_PROGMODE})[2]==0 && !mockPins[11] && !SPI.active,"TPI cleanup");
+        check(mockPins[10]==!voltage && mockPins[11]==voltage,"TPI changed RESET during NVM operations");
+        const auto shutdown=pinEvents.size();
+        check(request({CMD_XPROG,XPRG_CMD_LEAVE_PROGMODE})[2]==0,"TPI LEAVE");
+        mockPinWriteHook={};
+        clean();
+        check(pinEvents.size()>shutdown+1 && pinEvents[shutdown][0]==11 &&
+              pinEvents[shutdown][1]==LOW && pinEvents[shutdown+1][0]==10 &&
+              pinEvents[shutdown+1][1]==HIGH,"TPI shutdown order");
+        check(std::none_of(pinEvents.begin(),pinEvents.end(),[&](const auto &row) {
+            return (!voltage && row[0]==11 && row[1]==HIGH) ||
+                   (row[0]==10 && row[1]==LOW && &row>=&pinEvents[shutdown]);
+        }),"TPI raised HV in LV or released clamp during shutdown");
+        if(voltage) {
+            const auto transfers=SPI.transfers;
+            const auto pins=mockPins;
+            check(tpi_enter(0)[2]==XPRG_ERR_FAILED && SPI.transfers==transfers &&
+                  target_pins_equal(pins),"TPI LV reopened after possible residual 12 V");
+            clean();
+        }
     }
     {
-        TPIDevice device; device.attach(); mode(XPRG_MODE_TPI);
+        TPIDevice device; device.attach();
         device.silent=true; mockTime=UINT32_MAX-20;
-        check(request({CMD_XPROG,XPRG_CMD_ENTER_PROGMODE})[2]==XPRG_ERR_TIMEOUT,"TPI missing target");
+        check(tpi_enter(1)[2]==XPRG_ERR_TIMEOUT,"TPI missing target");
         check(device.identityReads==3 && !SPI.active && !mockPins[11],"TPI retry limit/timeout cleanup");
         device.silent=false; device.badParity=true;
-        check(request({CMD_XPROG,XPRG_CMD_ENTER_PROGMODE})[2]==XPRG_ERR_FAILED,"TPI bad parity accepted");
+        check(tpi_enter(1)[2]==XPRG_ERR_FAILED,"TPI bad parity accepted");
         device.badParity=false; device.identity=0x81;
-        check(request({CMD_XPROG,XPRG_CMD_ENTER_PROGMODE})[2]==XPRG_ERR_FAILED,"TPI wrong identity accepted");
+        check(tpi_enter(1)[2]==XPRG_ERR_FAILED,"TPI wrong identity accepted");
         device.identity=0x80; device.active=false;
-        check(request({CMD_XPROG,XPRG_CMD_ENTER_PROGMODE})[2]==XPRG_ERR_TIMEOUT,"TPI NVM activation unbounded");
+        check(tpi_enter(1)[2]==XPRG_ERR_TIMEOUT,"TPI NVM activation unbounded");
         device.active=true;
-        check(request({CMD_XPROG,XPRG_CMD_ENTER_PROGMODE})[2]==0,"TPI re-open after failed activation");
+        check(tpi_enter(1)[2]==0,"TPI re-open after failed activation");
         device.badStop=true;
         check(request({CMD_XPROG,XPRG_CMD_READ_MEM,1,0,0,0x40,0,0,1})[2]==XPRG_ERR_FAILED,"TPI bad stop bit accepted");
-        check(!SPI.active && !mockPins[11],"TPI framing error leaked HV/SPI");
+        clean();
+        device.badStop=false;
+        check(tpi_enter(1)[2]==0,"TPI HV restart before NVM busy test");
+        device.busy=true;
+        check(pdi_write(1,2,0x4000,{0x12,0x34})[2]==XPRG_ERR_TIMEOUT,
+              "TPI did not bound NVM busy");
+        clean();
+        device.busy=false;
+        check(tpi_enter(1)[2]==0,"TPI HV restart before lease");
+        mockTime+=SMoSession::kIdleTimeout+1;
+        loop();
+        clean();
+        check(!SMoCommand::gProgrammingMode && tpi_enter(0)[2]==XPRG_ERR_FAILED,
+              "TPI HV expiry retained session or permitted LV");
+        check(tpi_enter(1)[2]==0,"TPI HV restart after lease");
+        check(dispatch({CMD_SIGN_ON})[1]==0,"TPI reconnect sign-on");
+        clean();
     }
-    std::cout<<"PASS TPI 4/5/9/10/20/40 write sizes, fuse/readback, identity, bounded retries, NVM timeout, parity/stop and recovery\n";
+    std::cout<<"PASS TPI LV/HV GPIO, ADC, C8 inhibit, 4/5/9/10/20/40 write sizes, fuse/readback, identity, bounded retries, NVM timeout, parity/stop and recovery\n";
+}
+
+static void xprog_contract_tests() {
+    SMoXPROG::ResetSession();
+    SMoCommand::gProgrammingMode=0;
+    const auto pins=mockPins;
+    const auto transfers=SPI.transfers;
+    const std::vector<uint8_t> enter={0x50,0x01}, leave={0x50,0x02}, query={0x50,0x80};
+    const uint8_t capsMask = (SMoTPI::Available() ? 7 : 1) |
+        (SMoUPDI::Available() ? 8 : 0) | (SMoUPDIHV::Available() ? 16 : 0);
+    const std::vector<uint8_t> caps={0x50,0x80,0,'S','M',2,capsMask};
+    check(dispatch(enter)[2]==XPRG_ERR_ILLEGAL_PARAM,"implicit default XPROG entry");
+    for (uint8_t protocol : {XPRG_MODE_TPI,XPRG_MODE_UPDI}) {
+        const uint8_t param=protocol==XPRG_MODE_TPI ? SMO_XPRG_PARAM_TPI_RESET : XPRG_PARAM_12V_UPDI_ACTIVATION;
+        const uint8_t other=protocol==XPRG_MODE_TPI ? XPRG_PARAM_12V_UPDI_ACTIVATION : SMO_XPRG_PARAM_TPI_RESET;
+        check(dispatch({0x51,protocol})[1]==0,"SETMODE stage");
+        check(dispatch({0x50,0x07,other,1})[2]==XPRG_ERR_ILLEGAL_PARAM,"cross-protocol voltage param");
+        check(dispatch(enter)[2]==XPRG_ERR_ILLEGAL_PARAM,"bad voltage left armed entry");
+        for (uint8_t voltage : {0,1}) {
+            check(dispatch({0x51,protocol})[1]==0,"select voltage protocol");
+            check(dispatch({0x50,0x07,param,voltage})[2]==0,"select LV/HV");
+            check(dispatch(query)==caps,"capability query changed selection or advertised HV");
+            const bool available = protocol == XPRG_MODE_TPI ? SMoTPI::Available() :
+                (voltage ? SMoUPDIHV::Available() : SMoUPDI::Available());
+            if (!available) {
+                check(dispatch(enter)[2]==XPRG_ERR_FAILED,"unimplemented voltage path reached ENTER");
+                check(dispatch(enter)[2]==XPRG_ERR_ILLEGAL_PARAM,"failed ENTER retained configuration");
+            } else {
+                check(dispatch(leave)[2]==0,"discard staged selection");
+            }
+            check(dispatch({0x51,protocol})[1]==0 && dispatch({0x50,0x07,param,voltage})[2]==0,
+                  "reselect after failed entry");
+            check(dispatch(leave)[2]==0 && dispatch(enter)[2]==XPRG_ERR_ILLEGAL_PARAM,
+                  "LEAVE kept unconsumed voltage selection");
+            check(dispatch({0x51,protocol})[1]==0 && dispatch({0x50,0x07,param,voltage})[2]==0,
+                  "reselect before attempting a voltage switch");
+            check(dispatch({0x50,0x07,param,uint8_t(voltage^1)})[2]==XPRG_ERR_ILLEGAL_PARAM &&
+                  dispatch(enter)[2]==XPRG_ERR_ILLEGAL_PARAM,"changed staged voltage without SETMODE");
+        }
+        check(dispatch({0x51,protocol})[1]==0 && dispatch({0x50,0x07,param,2})[2]==XPRG_ERR_ILLEGAL_PARAM,
+              "invalid LV/HV value");
+    }
+    check(dispatch({0x51,3})[1]==0 && dispatch({0x50,0x07,0x08,0})[2]==0,
+          "cannot explicitly clear erase-to-enter");
+    check(dispatch({0x50,0x07,0x08,1})[2]==XPRG_ERR_ILLEGAL_PARAM &&
+          dispatch(enter)[2]==XPRG_ERR_ILLEGAL_PARAM,"staged firmware retained permission to erase");
+    check(dispatch({0x51,2})[1]==0 && dispatch({0x50,0x07,0x80,1})[2]==0,"stage HV");
+    check(dispatch({0x51,2})[1]==0 && dispatch(enter)[2]==XPRG_ERR_ILLEGAL_PARAM,
+          "SETMODE kept an earlier HV selection");
+    check(dispatch({0x51,2})[1]==0 && dispatch({0x50,0x07,0x80,1})[2]==0,"stage HV before reconnect");
+    check(dispatch({CMD_SIGN_ON})[1]==0 && dispatch(enter)[2]==XPRG_ERR_ILLEGAL_PARAM,
+          "new sign-on kept an earlier HV selection");
+
+    mockTick=0;
+    mockTime=UINT32_MAX-100;
+    check(dispatch({0x51,2})[1]==0 && dispatch({0x50,0x07,0x80,1})[2]==0,"stage HV before wrap");
+    mockTime+=SMoSession::kIdleTimeout-1;
+    check(dispatch(query)==caps,"query near configuration timeout");
+    ++mockTime;
+    check(dispatch(enter)[2]==XPRG_ERR_ILLEGAL_PARAM,"old HV selection survived idle expiry/wrap");
+    mockTick=1;
+
+    check(target_pins_equal(pins) && SPI.transfers==transfers && !SMoCommand::gProgrammingMode,
+          "configuration, rejected ENTER or expiry touched the target");
+    std::cout<<"PASS XPROG A3: capability bytes, explicit mode/voltage, fail-closed ENTER, LEAVE and expiry\n";
 }
 
 static void validation_tests() {
@@ -441,6 +652,19 @@ static void validation_tests() {
     mockPins[11]=HIGH;
     setup();
     check(!mockPins[11] && mockPinModes[11]==OUTPUT,"startup left the 12V generator enabled/floating");
+    const auto capabilityPins=mockPins;
+    const auto capabilityTransfers=SPI.transfers;
+    check(dispatch({CMD_XPROG,SMO_XPRG_CMD_GET_CAPABILITIES})==
+          std::vector<uint8_t>({0x50,0x80,0,'S','M',2,
+              uint8_t((SMoTPI::Available() ? 7 : 1) |
+                    (SMoUPDI::Available() ? 8 : 0) | (SMoUPDIHV::Available() ? 16 : 0))}),
+          "unexpected XPROG capability response");
+    check(dispatch({CMD_XPROG,SMO_XPRG_CMD_GET_CAPABILITIES,0})==
+          std::vector<uint8_t>({0x50,0x80,XPRG_ERR_FAILED}), "oversize capability query accepted");
+    check(!SMoCommand::gProgrammingMode && capabilityTransfers==SPI.transfers,
+          "capability query changed target session or used SPI");
+    for(unsigned pin=0;pin<mockPins.size();++pin)
+        if(pin!=28 && pin!=29) check(mockPins[pin]==capabilityPins[pin],"capability query touched target GPIO");
     const std::vector<std::vector<uint8_t>> bad={
         {CMD_ENTER_PROGMODE_PP},{CMD_ENTER_PROGMODE_HVSP},{CMD_ENTER_PROGMODE_ISP},
         {CMD_PROGRAM_FLASH_ISP,0,0,0,0,0,0,0,0,0},
@@ -603,16 +827,6 @@ static void session_tests() {
     check(mockPins[11],"successful long command did not renew lease");
     ++mockTime; loop(); check(!mockPins[11],"HV idle after long operation did not expire");
 
-    {
-        TPIDevice device; device.attach(); mode(XPRG_MODE_TPI);
-        check(request({CMD_XPROG,XPRG_CMD_ENTER_PROGMODE})[2]==0,"TPI lease enter");
-        mockTime+=timeout-1;
-        check(dispatch({CMD_XPROG,0})[2]==XPRG_ERR_FAILED,"invalid XPROG accepted");
-        ++mockTime; loop();
-        check(!mockPins[11] && !mockPins[13] && !SPI.active && !SMoXPROG::HighVoltageActive(),"TPI idle left HV/session active");
-        check(request({CMD_XPROG,XPRG_CMD_ENTER_PROGMODE})[2]==0,"TPI reopen after expiry");
-        check(request({CMD_XPROG,XPRG_CMD_LEAVE_PROGMODE})[2]==0,"TPI leave after expiry recovery");
-    }
     check(dispatch(enterHVPP)[1]==0,"HV partial-frame expiry enter");
     mockTime+=timeout-1;
     Serial.input={MESSAGE_START,1};
@@ -622,7 +836,7 @@ static void session_tests() {
     check(dispatch(enterHVPP)[1]==0,"new connection was consumed as an expired partial header");
     check(dispatch({CMD_LEAVE_PROGMODE_PP,0,0})[1]==0,"HV leave after partial-frame recovery");
     mockTick=1;
-    std::cout<<"PASS HV idle lease: HVSP/HVPP/TPI, wraparound, ordered shutdown, invalid traffic, keepalive, long command and reconnect\n";
+    std::cout<<"PASS HV idle lease: HVSP/HVPP, wraparound, ordered shutdown, invalid traffic, keepalive, long command and reconnect\n";
 }
 
 void protocol_tests() {
@@ -632,6 +846,9 @@ void protocol_tests() {
     isp_tests();
     hv_tests();
     validation_tests();
+    xprog_contract_tests();
+    updi_tests();
+    updi_hv_tests();
     session_tests();
 }
 
@@ -715,7 +932,11 @@ int firmware_bridge(const char *protocol) {
 #endif
     PDIDevice pdi;
     TPIDevice tpi;
+    UPDIDevice updi(protocol);
+    const bool updiProtocol=std::string(protocol).rfind("updi-",0)==0;
+    const bool updiHVProtocol=std::string(protocol).rfind("updi-hv-",0)==0;
     LegacyDevice legacy(protocol);
+    setup();
     if(std::string(protocol)=="pdi") {
         pdi.memory[0x01000090]=0x1E;
         pdi.memory[0x01000091]=0x97;
@@ -725,6 +946,8 @@ int firmware_bridge(const char *protocol) {
         tpi.memory[0x3FC0]=0x1E;
         tpi.memory[0x3FC2]=0x03;
         tpi.attach();
+    } else if (updiProtocol) {
+        updi.Attach();
     } else {
         legacy.attach();
     }
@@ -734,8 +957,12 @@ int firmware_bridge(const char *protocol) {
         const unsigned count=(unsigned(high)<<8)|low;
         std::vector<uint8_t> result;
         if(count==0) {
-            const uint32_t commits=pdi.commits.size();
+            const uint32_t commits=updiProtocol ? updi.erases : pdi.commits.size();
             result={uint8_t(commits>>24),uint8_t(commits>>16),uint8_t(commits>>8),uint8_t(commits)};
+            if (updiHVProtocol) {
+                const uint32_t pulses=updi.hvPulses;
+                result.insert(result.end(), {uint8_t(pulses>>24),uint8_t(pulses>>16),uint8_t(pulses>>8),uint8_t(pulses)});
+            }
         } else {
             check(count<=275,"oversize bridge packet");
             std::vector<uint8_t> body(count);

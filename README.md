@@ -17,7 +17,10 @@ This fork includes support for the improved HVprog2 hardware. The local
 development target is ATmega32 at 7.3728 MHz.
 
 See [DEVELOPMENT.md](DEVELOPMENT.md) for setup and build instructions.
-[STABILIZATION.md](STABILIZATION.md) documents the current compatibility matrix,
-30-second HV idle shutdown, verified connector numbering and remaining hardware
-acceptance steps. Standard ISP/HVSP/HVPP work with public AVRDUDE; TPI/PDI through
-`stk500v2` require the corresponding AVRDUDE fork.
+[STABILIZATION.md](STABILIZATION.md) records the November compatibility tests,
+30-second HV idle shutdown and verified connector numbering.
+Standard ISP/HVSP/HVPP work with public AVRDUDE.
+The current [XPROG contract](specification/XPROG_CONTRACT.md) requires the
+  matching AVRDUDE for the ScratchMonkey XPROG profiles. TPI and UPDI run
+  in native simulators and require board acceptance for physical use.
+  [TPI adapter](specification/TPI_PROGRST.md) · [UPDI LV](specification/UPDI_LV.md) · [UPDI HV adapter](specification/UPDI_HV.md)

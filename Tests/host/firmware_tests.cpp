@@ -92,21 +92,16 @@ void parser_tests() {
     SMoCommand::SendResponse();
 }
 void xprog_tests() {
-    mode(XPRG_MODE_TPI);
-    check(request({CMD_XPROG_SETMODE,XPRG_MODE_UPDI})[1]==STATUS_CMD_FAILED,"UPDI accepted");
+    SMoXPROG::ResetSession();
+    check(request({CMD_XPROG_SETMODE,XPRG_MODE_JTAG})[1]==STATUS_CMD_FAILED,"JTAG accepted");
     check(request({CMD_XPROG_SETMODE})[1]==STATUS_CMD_FAILED,"short mode accepted");
     rejected({CMD_XPROG});
     rejected({CMD_XPROG,0xFE});
-    rejected({CMD_XPROG,XPRG_CMD_SET_PARAM,0xFE,0});
-    rejected({CMD_XPROG,XPRG_CMD_SET_PARAM,XPRG_PARAM_NVMBASE,0});
-    rejected({CMD_XPROG,XPRG_CMD_SET_PARAM,XPRG_PARAM_FLASHPAGESIZE,0,0});
-    rejected({CMD_XPROG,XPRG_CMD_READ_MEM,1,0,0,0,0,1,1}); // 257 bytes
+    check(request({CMD_XPROG,XPRG_CMD_SET_PARAM,XPRG_PARAM_NVMBASE,0})[2]==
+          XPRG_ERR_ILLEGAL_PARAM,"parameter accepted without selected protocol");
+    rejected({CMD_XPROG,XPRG_CMD_READ_MEM,1,0,0,0,0,1,1});
     rejected({CMD_XPROG,XPRG_CMD_READ_MEM,1,0,0,0,0,0,0});
-    rejected({CMD_XPROG,XPRG_CMD_WRITE_MEM,1,2,0,0,0,0,0,2,0xAA}); // payload short
-    auto reply=request({CMD_XPROG,XPRG_CMD_SET_PARAM,XPRG_PARAM_NVMBASE,0x01,0x02,0x03,0x04});
-    check(reply[2]==XPRG_ERR_OK && SMoXPROG::XPRGParam.NVMBase==0x01020304,"NVM base decoding");
-    reply=request({CMD_XPROG,XPRG_CMD_SET_PARAM,XPRG_PARAM_FLASHPAGESIZE,2,0});
-    check(reply[2]==XPRG_ERR_OK && SMoXPROG::XPRGParam.FlashPageSize==512,"flash page size decoding");
+    rejected({CMD_XPROG,XPRG_CMD_WRITE_MEM,1,2,0,0,0,0,0,2,0xAA});
 }
 void hvpp_read_tests() {
     // Distinct control-stack values expose low/high-byte selection mistakes.

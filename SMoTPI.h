@@ -36,7 +36,10 @@
 
 namespace SMoTPI {
     void Release();
-    extern uint16_t EnterProgmode();
+    bool Available();
+    bool HighVoltageActive();
+    void MarkHighVoltageUsed();
+    uint16_t EnterProgmode(uint8_t resetMode);
     extern uint16_t LeaveProgmode();
     extern uint16_t Erase();
     extern uint16_t WriteMem();

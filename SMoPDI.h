@@ -19,6 +19,7 @@
 
 namespace SMoPDI {
     void Release();
+    bool PagePending();
     extern uint16_t EnterProgmode();
     extern uint16_t LeaveProgmode();
     extern uint16_t Erase();

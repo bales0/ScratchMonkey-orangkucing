@@ -8,15 +8,21 @@ import socket
 import subprocess
 import tempfile
 import threading
+import time
 
 ROOT = Path(__file__).resolve().parents[2]
+CAPABILITIES_REQUEST = b'\x50\x80'
+PDI_CAPABILITIES = b'\x50\x80\x00SM\x02\x01'
 
 class Programmer:
-    def __init__(self, signature, signature_address=0, *, xprog=True, fault=None, page_size=512):
+    def __init__(self, signature, signature_address=0, *, xprog=True, fault=None, page_size=512,
+                 capabilities=PDI_CAPABILITIES, allow_reset=False):
         self.signature = bytes(signature)
         self.memory = dict(enumerate(self.signature, signature_address))
         self.events = []
         self.xprog = xprog
+        self.capabilities = capabilities
+        self.allow_reset = allow_reset
         self.fault = fault
         self.mode = None
         self.page_size = page_size
@@ -71,6 +77,9 @@ class Programmer:
                             conn.sendall(framed)  # stale ACK must not complete the next command
         except EOFError:
             pass
+        except ConnectionResetError as exc:
+            if not self.allow_reset:
+                self.error = exc
         except Exception as exc:
             self.error = exc
 
@@ -90,8 +99,12 @@ class Programmer:
         if cmd == 0x50:
             sub = body[1]
             self.events.append(('xprog', sub))
+            if body == CAPABILITIES_REQUEST:
+                return self.capabilities
             if sub == 7:
                 self.events.append(('param', body[2], int.from_bytes(body[3:], 'big')))
+                if self.fault == 'voltage_rejected' and body[2] in (0x80, 0x07):
+                    return bytes([cmd, sub, 4])
                 if body[2] == 5:
                     self.page_size = int.from_bytes(body[3:], 'big')
                 if body[2] == 2:
@@ -136,7 +149,12 @@ class Programmer:
                     self.memory.update(enumerate(data, address))
             elif sub == 3:
                 self.events.append(('erase', body[2], int.from_bytes(body[3:7], 'big')))
-            elif sub not in (1, 2):
+            elif sub == 2:
+                self.mode = None
+                self.page_buffer.clear()
+            elif sub == 1 and self.fault == 'enter_failed':
+                return bytes([cmd, sub, 3])
+            elif sub != 1:
                 raise AssertionError(f'unexpected XPROG command {sub:#x}')
             return bytes([cmd, sub, 0])
         if cmd == 0x1b:
@@ -156,12 +174,13 @@ class Programmer:
 
 class FirmwareProgrammer(Programmer):
     """Forward every request to the real firmware, with mocked electrical IO."""
-    def __init__(self, signature, signature_address=0, *, protocol, trace_path=None, **kwargs):
+    def __init__(self, signature, signature_address=0, *, protocol, trace_path=None,
+                 bridge_executable=None, **kwargs):
         self.trace_path = trace_path
         if trace_path:
             trace_path.write_text('')
         self.process = subprocess.Popen(
-            [str(ROOT / '.pio/tests-host/firmware_tests.exe'), '--bridge', protocol],
+            [str(bridge_executable or ROOT / '.pio/tests-host/firmware_tests.exe'), '--bridge', protocol],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         super().__init__(signature, signature_address, **kwargs)
 
@@ -200,12 +219,16 @@ class FirmwareProgrammer(Programmer):
         if self.trace_path:
             with self.trace_path.open('a') as trace:
                 trace.write('RX ' + reply.hex() + '\n')
+        if self.fault == 'lost_unlock_ack' and body == b'\x50\x01' and reply == b'\x50\x01\x00':
+            return None
         return reply
 
     def finish(self):
         try:
             super().finish()
-            self.commit_count = int.from_bytes(self.exchange(b''), 'big')
+            metrics = self.exchange(b'')
+            self.commit_count = int.from_bytes(metrics[:4], 'big')
+            self.hv_pulses = int.from_bytes(metrics[4:], 'big')
             self.process.stdin.close()
             self.process.wait(timeout=3)
             assert self.process.returncode == 0, self.process.stderr.read().decode(errors='replace')
@@ -219,7 +242,18 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--avrdude', type=Path, default=ROOT / '.pio/tools/avrdude/install/bin/avrdude.exe')
     parser.add_argument('--config', type=Path, default=ROOT / '.pio/tools/avrdude/install/etc/avrdude.conf')
+    parser.add_argument('--legacy-avrdude', type=Path, help='Pre-A1 binary for historical TPI regression cases')
+    parser.add_argument('--legacy-config', type=Path)
+    parser.add_argument('--legacy-firmware-tests', type=Path, help='Pre-A1 native firmware bridge')
+    parser.add_argument('--tpi-simulation-bridge', type=Path,
+                        help='Native firmware mock built with run_tests.py --tpi-simulation')
+    parser.add_argument('--updi-simulation-bridge', type=Path,
+                        help='Native firmware mock built with run_tests.py --updi-simulation')
+    parser.add_argument('--updi-hv-simulation-bridge', type=Path,
+                        help='Native adapter mock built with run_tests.py --updi-hv-simulation')
     args = parser.parse_args()
+    if bool(args.legacy_avrdude) != bool(args.legacy_config):
+        parser.error('--legacy-avrdude and --legacy-config must be provided together')
     build = ROOT / '.pio/tests-host'
     build.mkdir(parents=True, exist_ok=True)
     report_dir = ROOT / '.pio/stabilization'
@@ -229,13 +263,19 @@ def main():
                              capture_output=True, timeout=10)
     names = re.findall(r'^\s+(\S+)\s+=', (listing.stdout + listing.stderr).decode(errors='replace'), re.M)
     assert names and names == sorted(names, key=lambda value: (value.casefold(), value))
+    assert set(name for name in names if name.startswith('scratchmonkey')) == {
+        'scratchmonkey', 'scratchmonkey_pp', 'scratchmonkey_hvsp', 'scratchmonkey_tpi',
+        'scratchmonkey_hvtpi', 'scratchmonkey_pdi', 'scratchmonkey_updi', 'scratchmonkey_hvupdi',
+    }
     print('PASS programmer list sorted by short ID, including aliases')
 
     def exercise(name, profile, part, signature, signature_address=0, operations=(), extra_config=None,
-                 *, expected_success=True, factory=Programmer, **options):
+                 *, expected_success=True, factory=Programmer, legacy=False, **options):
         print(f'RUN {name}', flush=True)
+        started = time.monotonic()
         simulator = factory(signature, signature_address, **options)
-        cmd = [str(args.avrdude), '-C', str(args.config), '-c', profile, '-p', part,
+        executable, config = (args.legacy_avrdude, args.legacy_config) if legacy else (args.avrdude, args.config)
+        cmd = [str(executable), '-C', str(config), '-c', profile, '-p', part,
                '-P', f'net:127.0.0.1:{simulator.port}', '-D', *operations]
         if extra_config:
             cmd += ['-C', '+' + str(extra_config)]
@@ -251,7 +291,8 @@ def main():
         case_results.append(dict(name=name, profile=profile, target=part, command=cmd,
                                  expected='success' if expected_success else 'clear failure',
                                  actual_exit=result.returncode, status='PASS' if passed else 'FAIL',
-                                 evidence='SIMULATED',
+                                 elapsed_seconds=round(time.monotonic() - started, 3),
+                                 evidence='SIMULATED', client='baseline' if legacy else 'current',
                                  model='compiled firmware + SPI/GPIO' if factory is FirmwareProgrammer else 'protocol/NVM simulator'))
         (report_dir / 'xprog-matrix.json').write_text(json.dumps(case_results, indent=2) + '\n')
         assert passed, f'{name}:\n{log}'
@@ -271,7 +312,7 @@ def main():
     ):
         events = exercise(f'{profile}_{part}', profile, part, signature)
         assert ('command', enter) in events
-        assert not any(e[0] == 'mode' for e in events), profile
+        assert not any(e[0] in ('mode', 'xprog') for e in events), profile
         if enter == 0x10:
             assert ('command', 0x30) not in events and ('command', 0x20) not in events
         print(f'PASS {profile}/{part}: explicitly selected programming path')
@@ -279,9 +320,9 @@ def main():
     with tempfile.TemporaryDirectory(dir=build) as directory:
         fixture = Path(directory) / 'data.bin'
         fixture.write_bytes(bytes(range(256)) * 2 + bytes(range(88)))
-        events = exercise('pdi', 'stk500v2', 'x128a1', (0x1e, 0x97, 0x4c), 0x1000090,
+        events = exercise('pdi', 'scratchmonkey_pdi', 'x128a1', (0x1e, 0x97, 0x4c), 0x1000090,
                           ('-U', f'flash:w:{fixture}:r'))
-        assert ('mode', 0) in events
+        assert events.index(('xprog', 0x80)) < events.index(('mode', 0)) < events.index(('xprog', 1))
         assert ('param', 5, 512) in events
         assert ('param', 2, 32) in events
         writes = [e for e in events if e[0] == 'write']
@@ -296,7 +337,7 @@ def main():
             overlay.write_text(f'part parent "x128a1"\n id = "xpage";\n'
                                f' memory "flash"\n page_size = {size};\n ;\n;\n', encoding='utf-8')
             fixture.write_bytes(bytes(range(256)) * 2 + bytes(range(88)))
-            exercise(f'pdi_page_{size}', 'stk500v2', 'xpage', (0x1e, 0x97, 0x4c), 0x1000090,
+            exercise(f'pdi_page_{size}', 'scratchmonkey_pdi', 'xpage', (0x1e, 0x97, 0x4c), 0x1000090,
                      ('-U', f'flash:w:{fixture}:r'), extra_config=overlay)
             assert len(exercise.simulator.commits) == (600 + size - 1) // size
         print('PASS PDI: page sizes 32/64/128/256/512 with final partial page')
@@ -314,14 +355,14 @@ def main():
             record = bytes([len(data), (address >> 8) & 255, address & 255, 0]) + data
             records.append(':' + (record + bytes([-sum(record) & 255])).hex().upper())
         boundary.write_text('\n'.join(records + [':00000001FF']) + '\n', encoding='ascii')
-        exercise('pdi_app_boot', 'stk500v2', 'x128a1', (0x1e, 0x97, 0x4c), 0x1000090,
+        exercise('pdi_app_boot', 'scratchmonkey_pdi', 'x128a1', (0x1e, 0x97, 0x4c), 0x1000090,
                  ('-U', f'flash:w:{boundary}:i'))
         assert exercise.simulator.commits == [(1, 0x81fe00), (2, 0x820000)]
         print('PASS PDI: application/boot boundary uses separate page types and commits')
 
         for fault in ('short_read', 'wrong_subcommand', 'wrong_opcode', 'write_failed', 'write_collision', 'write_timeout',
                       'short_write', 'verify_corrupt', 'lost_ack'):
-            exercise(f'error_{fault}', 'stk500v2', 'x128a1', (0x1e, 0x97, 0x4c), 0x1000090,
+            exercise(f'error_{fault}', 'scratchmonkey_pdi', 'x128a1', (0x1e, 0x97, 0x4c), 0x1000090,
                      ('-U', f'flash:w:{fixture}:r'), expected_success=False, fault=fault)
             if fault == 'lost_ack':
                 assert sum(e[0] == 'write' for e in exercise.simulator.events) == 1
@@ -329,52 +370,253 @@ def main():
                 assert ('xprog', 2) in exercise.simulator.events, 'failed operation omitted XPROG LEAVE'
         print('PASS XPROG: truncated/mismatched replies, timeout, failed verify and lost ACK return failure')
 
-        exercise('duplicate_ack', 'stk500v2', 'x128a1', (0x1e, 0x97, 0x4c), 0x1000090,
+        exercise('duplicate_ack', 'scratchmonkey_pdi', 'x128a1', (0x1e, 0x97, 0x4c), 0x1000090,
                  ('-U', f'flash:w:{fixture}:r'), fault='duplicate_ack')
         assert len(exercise.simulator.commits) == 2
         print('PASS XPROG: duplicate ACK does not replay writes or complete a different command')
 
-        events = exercise('original_stk500_no_xprog', 'stk500v2', 'x128a1', (0x1e, 0x97, 0x4c),
-                          expected_success=False, xprog=False)
-        assert ('command', 0x50) not in events
-        assert ('command', 0x10) not in events, 'unsupported XPROG fell back to ISP'
-        print('PASS original STK500: rejected probe prevents XPROG programming')
-        events = exercise('original_stk500_no_tpi', 'stk500v2', 't10', (0x1e, 0x90, 3),
-                          expected_success=False, xprog=False)
-        assert ('command', 0x50) not in events and ('command', 0x10) not in events
+        # SETMODE succeeds on some legacy firmware without the new electrical contract.
+        for name, response in (
+            ('legacy', b'\x50\x80\x01'),
+            ('short', PDI_CAPABILITIES[:-1]),
+            ('extra', PDI_CAPABILITIES + b'\x00'),
+            ('wrong_magic', b'\x50\x80\x00XX\x02\x01'),
+            ('prior_contract', b'\x50\x80\x00SM\x01\x01'),
+            ('missing_pdi', b'\x50\x80\x00SM\x02\x00'),
+        ):
+            events = exercise(f'capabilities_{name}', 'scratchmonkey_pdi', 'x128a1',
+                              (0x1e, 0x97, 0x4c), operations=('-n',),
+                              expected_success=False, capabilities=response, allow_reset=name == 'extra')
+            assert [e[1] for e in events if e[0] == 'xprog'] == [0x80], events
+            assert not any(e[0] == 'mode' or e in [('command', 0x10), ('command', 0x02)]
+                           for e in events), events
+
+        if args.legacy_firmware_tests:
+            events = exercise('legacy_firmware_pdi', 'scratchmonkey_pdi', 'x128a1', (0, 0, 0),
+                              operations=('-F', '-n'), expected_success=False,
+                              factory=FirmwareProgrammer, protocol='pdi',
+                              bridge_executable=args.legacy_firmware_tests)
+            requests = [e[1] for e in events if e[0] == 'request' and e[1][:2] in ('50', '51', '10', '02')]
+            assert requests == ['5080'], events
+
+        for profile, part, model, wire_mode, param, voltage, opposite in (
+            ('scratchmonkey_tpi', 't10', 'tpi', 2, 0x80, 0, 0x04),
+            ('scratchmonkey_hvtpi', 't10', 'tpi', 2, 0x80, 1, 0x02),
+            ('scratchmonkey_updi', 't1616', 'isp', 3, 0x07, 0, 0x10),
+            ('scratchmonkey_hvupdi', 't1616', 'isp', 3, 0x07, 1, 0x08),
+        ):
+            events = exercise(f'blocked_{profile}', profile, part, (0, 0, 0),
+                              operations=('-n',), expected_success=False,
+                              factory=FirmwareProgrammer, protocol=model)
+            assert [e[1] for e in events if e[0] == 'request' and e[1].startswith('50')] == ['5080']
+            assert not any(e in events for e in (('command', 0x10), ('command', 0x51), ('command', 0x02)))
+            events = exercise(f'opposite_voltage_{profile}', profile, part, (0, 0, 0),
+                              operations=('-F', '-n'), expected_success=False,
+                              capabilities=PDI_CAPABILITIES[:-1] + bytes([opposite]))
+            assert [e[1] for e in events if e[0] == 'xprog'] == [0x80] and not any(e[0] == 'mode' for e in events)
+            for fault in ('enter_failed', 'voltage_rejected'):
+                events = exercise(f'negotiation_{profile}_{fault or "staged"}', profile, part, (0, 0, 0),
+                                  operations=('-F', '-e', '-n'), expected_success=False, fault=fault,
+                                  capabilities=PDI_CAPABILITIES[:-1] + b'\x1f')
+                expected = [0x80, 7, 1, 2] if fault == 'enter_failed' else [0x80, 7, 2]
+                params = [('mode', wire_mode), ('param', param, voltage)]
+                if profile == 'scratchmonkey_hvupdi' and fault == 'enter_failed':
+                    expected.insert(2, 7)
+                    params.append(('param', 0x81, 0x1e9421))
+                assert [e[1] for e in events if e[0] == 'xprog'] == expected, events
+                assert [e for e in events if e[0] in ('mode', 'param')] == params, events
+                assert not any(e in events for e in (('command', 0x10), ('command', 0x02))), events
+
+        def reject_before_connect(name, profile, part, options, expected_error):
+            with socket.socket() as listener:
+                listener.bind(('127.0.0.1', 0))
+                listener.listen()
+                listener.setblocking(False)
+                command = [str(args.avrdude), '-C', str(args.config), '-c', profile,
+                           '-p', part, '-P', f'net:127.0.0.1:{listener.getsockname()[1]}', *options, '-n']
+                result = subprocess.run(command, capture_output=True, timeout=10)
+                error = result.stderr.decode(errors='replace')
+                (build / f'{name}.log').write_text(error, encoding='utf-8')
+                assert result.returncode != 0 and expected_error in error, error
+                try:
+                    connection, _ = listener.accept()
+                except BlockingIOError:
+                    pass
+                else:
+                    connection.close()
+                    raise AssertionError(f'{name} opened the connection')
+                case_results.append(dict(name=name, command=command, expected=expected_error,
+                                         actual_exit=result.returncode, status='PASS', evidence='SIMULATED'))
+
+        for profile, part in (
+            ('stk500v2', 't10'),
+            ('scratchmonkey', 'x128a1'),
+            ('scratchmonkey_pdi', 't13'),
+            ('scratchmonkey_updi', 't10'),
+        ):
+            reject_before_connect(f'incompatible_{profile}', profile, part, ('-F',),
+                                  'no programming modes in common')
+        reject_before_connect('abbreviated_scratchmonkey', 'scratchmonkey_pd', 'x128a1',
+                              (), 'cannot find programmer id')
+        reject_before_connect('conflicting_hvupdi_option', 'scratchmonkey_updi', 't1616',
+                              ('-x', 'hvupdi'), 'invalid extended parameter -x hvupdi')
+
+        # A part advertising both modes must still take the profile's exact PDI path.
+        overlay.write_text('part parent "x128a1"\n id = "smdual";\n'
+                           ' prog_modes = PM_TPI | PM_PDI;\n;\n', encoding='utf-8')
+        events = exercise('explicit_pdi_dual_mode', 'scratchmonkey_pdi', 'smdual', (0x1e, 0x97, 0x4c),
+                          0x1000090, ('-n',), extra_config=overlay)
+        assert [e[1] for e in events if e[0] == 'mode'] == [0]
+        events = exercise('pdi_dry_run', 'scratchmonkey_pdi', 'x128a1', (0x1e, 0x97, 0x4c),
+                          0x1000090, ('-v', '-n', '-U', f'flash:w:{fixture}:r'))
+        assert not any(e[0] in ('erase', 'write') for e in events), events
+        exercise('pdi_terminal_signature', 'scratchmonkey_pdi', 'x128a1', (0x1e, 0x97, 0x4c),
+                 0x1000090, ('-T', 'sig'))
+        events = exercise('pdi_explicit_erase', 'scratchmonkey_pdi', 'x128a1', (0x1e, 0x97, 0x4c),
+                          0x1000090, ('-e',))
+        assert [e for e in events if e[0] == 'erase'] == [('erase', 1, 0)]
+        print('PASS exact profiles, gated firmware, capability/status checks and no fallback')
+
+        if args.tpi_simulation_bridge:
+            tpi_data = Path(directory) / 'tpi-flash.bin'
+            tpi_fuse = Path(directory) / 'tpi-fuse.bin'
+            tpi_data.write_bytes(bytes((0x12, 0x34, 0x56, 0x78)))
+            tpi_fuse.write_bytes(bytes((0xfe,)))
+            for profile, voltage in (('scratchmonkey_tpi', 0), ('scratchmonkey_hvtpi', 1)):
+                events = exercise(f'firmware_{profile}', profile, 't10', (0x1e, 0x90, 0x03), 0x3fc0,
+                                  ('-e', '-U', f'flash:w:{tpi_data}:r', '-U', f'fuse:w:{tpi_fuse}:r'),
+                                  factory=FirmwareProgrammer, protocol='tpi',
+                                  bridge_executable=args.tpi_simulation_bridge)
+                packets = [event[1] for event in events if event[0] == 'request']
+                assert packets.index('5080') < packets.index('5102') < packets.index(f'500780{voltage:02x}') < packets.index('5001')
+                assert packets.count('5001') == 1 and packets.count('5002') == 1
+                assert len([p for p in packets if p.startswith('500301')]) == 1
+                assert len([p for p in packets if p.startswith('500309')]) == 1
+                assert any(p.startswith('500401') for p in packets)
+                assert any(p.startswith('500404') for p in packets)
+                assert not any(p.startswith('02') for p in packets)
+            print('PASS explicit TPI LV/HV with real AVRDUDE and compiled firmware: erase, Flash/fuse, readback')
+        else:
+            print('SKIP explicit TPI end-to-end: native simulator bridge not supplied')
+
+        if args.updi_simulation_bridge:
+            updi_data = Path(directory) / 'updi-data.bin'
+            updi_data.write_bytes(bytes(range(37)))
+            for part, model in (('t202', 'tiny0'), ('t1616', 'tiny1'), ('m4809', 'mega0')):
+                events = exercise(f'updi_{part}_verify', 'scratchmonkey_updi', part, (0, 0, 0),
+                                  operations=('-e', '-U', f'flash:w:{updi_data}:r',
+                                              '-U', f'eeprom:w:{updi_data}:r',
+                                              '-U', 'fuse0:w:0x02:m'),
+                                  factory=FirmwareProgrammer, protocol=f'updi-{model}',
+                                  bridge_executable=args.updi_simulation_bridge)
+                packets = [event[1] for event in events if event[0] == 'request']
+                assert packets.index('5080') < packets.index('5103') < packets.index('50070700') < packets.index('5001')
+                assert packets.index('5001') < packets.index('5007061000') < packets.index('500508000000000020')
+                assert packets.count('5001') == 1 and packets.count('5002') == 1
+                assert exercise.simulator.commit_count == 1
+                assert not any(p.startswith(('02', '10', '20', '30', '50070801')) for p in packets)
+            for name, options, successful, erased in (
+                ('locked_read', ('-U', 'signature:r:-:h'), False, 0),
+                ('locked_dry_run', ('-e', '-n'), False, 0),
+                ('locked_explicit', ('-e',), True, 1),
+                ('locked_lost_ack', ('-e',), False, 1),
+                ('locked_lost_transport', ('-e',), False, 1),
+                ('nvm2', ('-F', '-e'), False, 0),
+            ):
+                events = exercise(f'updi_{name}', 'scratchmonkey_updi', 't1616', (0, 0, 0),
+                                  operations=options, expected_success=successful, factory=FirmwareProgrammer,
+                                  protocol=f'updi-tiny1-{name}', bridge_executable=args.updi_simulation_bridge,
+                                  fault='lost_unlock_ack' if name == 'locked_lost_transport' else None)
+                packets = [event[1] for event in events if event[0] == 'request']
+                assert packets.count('50070801') == erased and exercise.simulator.commit_count == erased
+                assert not any(p.startswith('500301') for p in packets)
+                if name == 'locked_lost_transport':
+                    assert packets.count('5001') == 2, packets
+            print('PASS explicit UPDI LV through AVRDUDE, compiled firmware, 8E2 and NVM0 model')
+        else:
+            print('SKIP UPDI LV end-to-end: native simulator bridge not supplied')
+
+        if args.updi_hv_simulation_bridge:
+            data = Path(directory) / 'hvupdi-data.bin'
+            data.write_bytes(bytes(range(37)))
+            for name, profile, part, model, options, success, pulses, erases, fault in (
+                ('verify', 'scratchmonkey_hvupdi', 't1616', 'tiny1',
+                 ('-e', '-U', f'flash:w:{data}:r', '-U', 'fuse0:w:0x02:m'), True, 1, 1, None),
+                ('locked', 'scratchmonkey_hvupdi', 't1616', 'tiny1-locked',
+                 ('-e',), False, 1, 0, None),
+                ('lost_enter', 'scratchmonkey_hvupdi', 't1616', 'tiny1',
+                 ('-U', 'signature:r:-:h'), False, 1, 0, 'lost_unlock_ack'),
+                ('lost_erase', 'scratchmonkey_hvupdi', 't1616', 'tiny1-lost_ack',
+                 ('-e',), False, 1, 1, None),
+                ('missing_adapter', 'scratchmonkey_hvupdi', 't1616', 'tiny1-missing',
+                 ('-n',), False, 0, 0, None),
+                ('dedicated_pin', 'scratchmonkey_hvupdi', 'm4809', 'mega0',
+                 ('-F', '-e'), False, 0, 0, None),
+                ('unapproved_shared_pin', 'scratchmonkey_hvupdi', 't202', 'tiny0',
+                 ('-F', '-e'), False, 0, 0, None),
+                ('no_lv_fallback', 'scratchmonkey_updi', 't1616', 'tiny1',
+                 ('-U', 'signature:r:-:h'), False, 0, 0, None),
+            ):
+                events = exercise(f'hvupdi_{name}', profile, part, (0, 0, 0),
+                                  operations=options, expected_success=success, factory=FirmwareProgrammer,
+                                  protocol=f'updi-hv-{model}', fault=fault,
+                                  bridge_executable=args.updi_hv_simulation_bridge)
+                packets = [event[1] for event in events if event[0] == 'request']
+                assert exercise.simulator.hv_pulses == pulses and exercise.simulator.commit_count == erases
+                assert not any(p.startswith(('02', '10', '20', '30', '50070801')) for p in packets)
+                if name in ('dedicated_pin', 'unapproved_shared_pin'):
+                    assert not any(p.startswith(('50', '51')) for p in packets), packets
+                elif name == 'no_lv_fallback':
+                    assert packets.count('50070700') == 1 and '50070701' not in packets, packets
+                else:
+                    assert packets.index('5080') < packets.index('5103') < packets.index('50070701')
+                    assert packets.index('50070701') < packets.index('5007811e9421') < packets.index('5001')
+                    assert packets.count('5001') == 1, packets
+                    assert packets.count('50030100000000') == erases, packets
+            print('PASS explicit UPDI HV: real AVRDUDE, one modeled pulse, locked/unsupported targets and lost ACK')
+        else:
+            print('SKIP UPDI HV end-to-end: native adapter bridge not supplied')
 
         events = exercise('original_stk500_isp', 'stk500v2', 't13', (0x1e, 0x90, 7), xprog=False)
         assert ('command', 0x10) in events and not any(e[0]=='mode' for e in events)
         print('PASS original STK500: ISP without XPROG probe')
 
-        exercise('firmware_pdi', 'stk500v2', 'x128a1', (0x1e, 0x97, 0x4c), 0x1000090,
+        exercise('firmware_pdi', 'scratchmonkey_pdi', 'x128a1', (0x1e, 0x97, 0x4c), 0x1000090,
                  ('-U', f'flash:w:{fixture}:r'), factory=FirmwareProgrammer, protocol='pdi')
         assert exercise.simulator.commit_count == 2
         print('PASS real AVRDUDE -> compiled firmware -> SPI -> NVM buffer: PDI 512B pages and verify')
 
-        fixture.write_bytes(b'\xfe')
-        events = exercise('tpi', 'stk500v2', 't10', (0x1e, 0x90, 0x03), 0x3fc0,
-                          ('-U', f'fuse:w:{fixture}:r'))
-        assert ('mode', 2) in events
-        erase = next(i for i, e in enumerate(events) if e[0:2] == ('erase', 9))
-        write = next(i for i, e in enumerate(events) if e[0:2] == ('write', 4))
-        assert erase < write
-        print('PASS TPI: XPROG, configuration erase before byte fuse write and verification')
+        if args.legacy_avrdude:
+            fixture.write_bytes(b'\xfe')
+            events = exercise('tpi', 'stk500v2', 't10', (0x1e, 0x90, 0x03), 0x3fc0,
+                              ('-U', f'fuse:w:{fixture}:r'), legacy=True)
+            assert ('mode', 2) in events
+            erase = next(i for i, e in enumerate(events) if e[0:2] == ('erase', 9))
+            write = next(i for i, e in enumerate(events) if e[0:2] == ('write', 4))
+            assert erase < write
+            print('PASS TPI: XPROG, configuration erase before byte fuse write and verification')
 
-        exercise('firmware_tpi', 'stk500v2', 't10', (0x1e, 0x90, 0x03), 0x3fc0,
-                 ('-U', f'fuse:w:{fixture}:r'), factory=FirmwareProgrammer, protocol='tpi')
-        print('PASS real AVRDUDE -> compiled firmware -> TPI: fuse write and verify')
+            if args.legacy_firmware_tests:
+                exercise('legacy_firmware_tpi', 'stk500v2', 't10', (0x1e, 0x90, 0x03), 0x3fc0,
+                         ('-U', f'fuse:w:{fixture}:r'), factory=FirmwareProgrammer, protocol='tpi',
+                         bridge_executable=args.legacy_firmware_tests, legacy=True)
+                print('PASS historical AVRDUDE + firmware TPI: fuse write and verify')
+            else:
+                print('SKIP historical compiled TPI firmware: no pre-A3 firmware bridge supplied')
 
-        # A synthetic full-page configuration region exercises the other callback.
-        overlay = Path(directory) / 'paged.conf'
-        overlay.write_text('part parent "t10"\n id = "t10paged";\n memory "fuse"\n size = 16;\n page_size = 16;\n ;\n;\n', encoding='utf-8')
-        fixture.write_bytes(b'\xfe' + b'\xff' * 15)
-        events = exercise('tpi_paged', 'stk500v2', 't10paged', (0x1e, 0x90, 0x03), 0x3fc0,
-                          ('-U', f'fuse:w:{fixture}:r'), extra_config=overlay)
-        erase = next(i for i, e in enumerate(events) if e[0:2] == ('erase', 9))
-        write = next(i for i, e in enumerate(events) if e[0:2] == ('write', 4))
-        assert erase < write
-        print('PASS TPI: configuration erase before paged fuse write and verification')
+            # A synthetic full-page configuration region exercises the other callback.
+            overlay = Path(directory) / 'paged.conf'
+            overlay.write_text('part parent "t10"\n id = "t10paged";\n memory "fuse"\n size = 16;\n page_size = 16;\n ;\n;\n', encoding='utf-8')
+            fixture.write_bytes(b'\xfe' + b'\xff' * 15)
+            events = exercise('tpi_paged', 'stk500v2', 't10paged', (0x1e, 0x90, 0x03), 0x3fc0,
+                              ('-U', f'fuse:w:{fixture}:r'), extra_config=overlay, legacy=True)
+            erase = next(i for i, e in enumerate(events) if e[0:2] == ('erase', 9))
+            write = next(i for i, e in enumerate(events) if e[0:2] == ('write', 4))
+            assert erase < write
+            print('PASS TPI: configuration erase before paged fuse write and verification')
+
+        else:
+            print('SKIP historical TPI host regressions: pre-A1 AVRDUDE not supplied')
 
 if __name__ == '__main__':
     main()

@@ -14,246 +14,414 @@
 
 // The same license as main part applies.
 
+#include <Arduino.h>
 #include "SMoCommand.h"
 #include "SMoGeneral.h"
 #include "SMoXPROG.h"
-#include "SMoTPI.h"
 #include "SMoPDI.h"
+#include "SMoTPI.h"
+#include "SMoUPDI.h"
+#include "SMoUPDIHV.h"
+#include "SMoSession.h"
 
-struct SMoXPROG::param_t SMoXPROG::XPRGParam = {0, 0, 0x33, 0x32, 0};
-static bool sActive = false;
+static constexpr SMoXPROG::param_t kDefaultParams = {0, 0, 0x33, 0x32, 0};
+SMoXPROG::param_t SMoXPROG::XPRGParam = kDefaultParams;
 
-static uint8_t SelectedProtocol = XPRG_MODE_TPI;
+enum class XprogState : uint8_t { Idle, Selected, Active };
+static XprogState sState;
+static const uint8_t kUnselected = 0xff;
+static uint8_t sMode = kUnselected;
+static uint8_t sResetMode = kUnselected;
+static uint32_t sConfiguredAt;
+static bool sEraseToEnter;
+static bool sHVTargetSelected;
 
-
-static bool
-ValidRequest(uint8_t command)
+static uint16_t ReadBE16(const uint8_t *bytes)
 {
-    // gSize includes CMD_XPROG; all offsets below are in XPRG_Body.
+    return uint16_t(bytes[0]) << 8 | bytes[1];
+}
+
+static uint32_t ReadBE32(const uint8_t *bytes)
+{
+    return uint32_t(bytes[0]) << 24 | uint32_t(bytes[1]) << 16 | ReadBE16(bytes+2);
+}
+
+static bool ValidPDIRequest(uint8_t command)
+{
+    // At this point PDI is active and the address of the NVM controller is known.
     switch (command) {
-    case XPRG_CMD_ENTER_PROGMODE:
-    case XPRG_CMD_LEAVE_PROGMODE:
-        return SMoCommand::gSize == 2;
     case XPRG_CMD_ERASE:
-        if (SMoCommand::gSize != 7) return false;
-        return SelectedProtocol == XPRG_MODE_TPI ?
-            (XPRG_Body[1] == XPRG_ERASE_CHIP || XPRG_Body[1] == XPRG_ERASE_CONFIG) :
-            (XPRG_Body[1] >= XPRG_ERASE_CHIP && XPRG_Body[1] <= XPRG_ERASE_USERSIG);
+        return SMoCommand::gSize == 7 &&
+            XPRG_Body[1] >= XPRG_ERASE_CHIP && XPRG_Body[1] <= XPRG_ERASE_USERSIG;
     case XPRG_CMD_CRC:
         return SMoCommand::gSize == 3 && XPRG_Body[1] >= XPRG_CRC_APP && XPRG_Body[1] <= XPRG_CRC_FLASH;
-    case XPRG_CMD_SET_PARAM:
-        if (SMoCommand::gSize < 3)
-            return false;
-        switch (XPRG_Body[1]) {
-        case XPRG_PARAM_NVMBASE: {
-            if (SMoCommand::gSize != 7) return false;
-            const uint32_t base = (uint32_t)XPRG_Body[2] << 24 |
-                (uint32_t)XPRG_Body[3] << 16 | (uint16_t)XPRG_Body[4] << 8 | XPRG_Body[5];
-            return base <= UINT32_MAX-0x10;
-        }
-        case XPRG_PARAM_EEPPAGESIZE:
-        case XPRG_PARAM_FLASHPAGESIZE: {
-            if (SMoCommand::gSize != 5)
-                return false;
-            uint16_t size = (uint16_t(XPRG_Body[2]) << 8) | XPRG_Body[3];
-            return size >= 2 && size <= 512 && !(size & (size - 1));
-        }
-        case XPRG_PARAM_NVMCMD_REG:
-        case XPRG_PARAM_NVMCSR_REG:
-            return SMoCommand::gSize == 4 && XPRG_Body[2] < 64;
-        default:
-            return false;
-        }
     case XPRG_CMD_WRITE_MEM: {
-        if (SMoCommand::gSize < 10)
-            return false;
-        uint16_t size = (uint16_t(XPRG_Body[7]) << 8) | XPRG_Body[8];
-        if (!size || size > 256 || SMoCommand::gSize != size + 10 ||
-            XPRG_Body[1] < XPRG_MEM_TYPE_APPL || XPRG_Body[1] > XPRG_MEM_TYPE_USERSIG ||
-            (XPRG_Body[2] & ~3)) return false;
-        const uint32_t address = (uint32_t)XPRG_Body[3] << 24 |
-            (uint32_t)XPRG_Body[4] << 16 | (uint16_t)XPRG_Body[5] << 8 | XPRG_Body[6];
+        if (SMoCommand::gSize < 10) return false;
+        const uint16_t size = ReadBE16(XPRG_Body+7);
+        const uint8_t type = XPRG_Body[1], flags = XPRG_Body[2];
+        if (!size || size > 256 || SMoCommand::gSize != size + 10 || (flags & ~3) ||
+            type < XPRG_MEM_TYPE_APPL || type > XPRG_MEM_TYPE_USERSIG) return false;
+        const uint32_t address = ReadBE32(XPRG_Body+3);
         if (address > UINT32_MAX-size) return false;
-        if (SelectedProtocol == XPRG_MODE_TPI)
-            return address <= 0xFFFFUL && size <= 0x10000UL-address && !(address & 1);
-        if (XPRG_Body[1] == XPRG_MEM_TYPE_FUSE || XPRG_Body[1] == XPRG_MEM_TYPE_LOCKBITS)
+        if (type == XPRG_MEM_TYPE_FUSE || type == XPRG_MEM_TYPE_LOCKBITS)
             return size == 1;
-        if (XPRG_Body[1] != XPRG_MEM_TYPE_EEPROM && (address & 1)) return false;
-        const uint16_t pageSize = XPRG_Body[1] == XPRG_MEM_TYPE_EEPROM ?
+        if (type != XPRG_MEM_TYPE_EEPROM && address & 1) return false;
+        const uint16_t pageSize = type == XPRG_MEM_TYPE_EEPROM ?
             SMoXPROG::XPRGParam.EEPageSize : SMoXPROG::XPRGParam.FlashPageSize;
-        if (!(XPRG_Body[2] & (1 << XPRG_MEM_WRITE_WRITE)) && pageSize &&
-            size > pageSize-(address & (pageSize-1))) return false;
-        return true;
+        if (!pageSize) return false;
+        if (!(flags & (1 << XPRG_MEM_WRITE_WRITE))) {
+            // Reserve enough room for a final fragment. Flash fragments must
+            // end on an even address to avoid padding the continuation.
+            const uint16_t left = pageSize-(address & (pageSize-1));
+            return flags == 0 && size < left &&
+                (type == XPRG_MEM_TYPE_EEPROM || !(size & 1));
+        }
+        // Account for the one-byte Flash padding at the end of an odd write.
+        return type == XPRG_MEM_TYPE_EEPROM || !(size & 1) || address + size < UINT32_MAX;
     }
     case XPRG_CMD_READ_MEM: {
-        if (SMoCommand::gSize != 9)
-            return false;
-        uint16_t size = (uint16_t(XPRG_Body[6]) << 8) | XPRG_Body[7];
-        const uint32_t address = (uint32_t)XPRG_Body[2] << 24 |
-            (uint32_t)XPRG_Body[3] << 16 | (uint16_t)XPRG_Body[4] << 8 | XPRG_Body[5];
+        if (SMoCommand::gSize != 9) return false;
+        const uint16_t size = ReadBE16(XPRG_Body+6);
+        const uint32_t address = ReadBE32(XPRG_Body+2);
         return size && size <= 256 && address <= UINT32_MAX-size &&
-            XPRG_Body[1] >= XPRG_MEM_TYPE_APPL && XPRG_Body[1] <= XPRG_MEM_TYPE_FACTORY_CALIBRATION &&
-            (SelectedProtocol != XPRG_MODE_TPI || (address <= 0xFFFFUL && size <= 0x10000UL-address));
+            XPRG_Body[1] >= XPRG_MEM_TYPE_APPL && XPRG_Body[1] <= XPRG_MEM_TYPE_FACTORY_CALIBRATION;
     }
     default:
         return false;
     }
 }
 
-static uint16_t
-SetParam()
+static bool ValidTPIRequest(uint8_t command)
 {
-    switch (XPRG_Body[1]) {
-    case XPRG_PARAM_NVMBASE:
-        SMoXPROG::XPRGParam.NVMBase = (uint32_t)XPRG_Body[2] << 24 |
-            (uint32_t)XPRG_Body[3] << 16 | (uint16_t)XPRG_Body[4] << 8 | XPRG_Body[5];
-        break;
+    switch (command) {
+    case XPRG_CMD_READ_MEM: {
+        if (SMoCommand::gSize != 9) return false;
+        const uint16_t size = ReadBE16(XPRG_Body+6);
+        const uint32_t address = ReadBE32(XPRG_Body+2);
+        return size && size <= 256 && address + uint32_t(size) <= 0x10000UL &&
+            address < 0x10000UL && XPRG_Body[1] >= XPRG_MEM_TYPE_APPL &&
+            XPRG_Body[1] <= XPRG_MEM_TYPE_FACTORY_CALIBRATION;
+    }
+    case XPRG_CMD_WRITE_MEM: {
+        if (SMoCommand::gSize < 10) return false;
+        const uint16_t size = ReadBE16(XPRG_Body+7);
+        const uint32_t address = ReadBE32(XPRG_Body+3);
+        const uint8_t type = XPRG_Body[1];
+        return size && size <= 256 && SMoCommand::gSize == size + 10 &&
+            address < 0x10000UL && address + size <= 0x10000UL && !(address & 1) &&
+            !(XPRG_Body[2] & ~(1 << XPRG_MEM_WRITE_WRITE)) &&
+            (type == XPRG_MEM_TYPE_APPL ||
+             (size == 1 && (type == XPRG_MEM_TYPE_FUSE || type == XPRG_MEM_TYPE_LOCKBITS)));
+    }
+    case XPRG_CMD_ERASE:
+        return SMoCommand::gSize == 7 && !XPRG_Body[2] && !XPRG_Body[3] &&
+            (XPRG_Body[1] == XPRG_ERASE_CHIP || XPRG_Body[1] == XPRG_ERASE_CONFIG);
+    default:
+        return false;
+    }
+}
+
+static uint8_t SetPDIParam(uint8_t param)
+{
+    if (SMoPDI::PagePending()) return XPRG_ERR_ILLEGAL_PARAM;
+    switch (param) {
+    case XPRG_PARAM_NVMBASE: {
+        if (SMoCommand::gSize != 7) break;
+        const uint32_t base = ReadBE32(XPRG_Body+2);
+        if (!base || base > UINT32_MAX-0x10) break;
+        SMoXPROG::XPRGParam.NVMBase = base;
+        return XPRG_ERR_OK;
+    }
     case XPRG_PARAM_EEPPAGESIZE:
-        SMoXPROG::XPRGParam.EEPageSize = (uint16_t(XPRG_Body[2]) << 8) | XPRG_Body[3];
-        break;
-    case XPRG_PARAM_NVMCMD_REG:
-        SMoXPROG::XPRGParam.NVMCMD = XPRG_Body[2];
-        break;
-    case XPRG_PARAM_NVMCSR_REG:
-        SMoXPROG::XPRGParam.NVMCSR = XPRG_Body[2];
-        break;
-    case XPRG_PARAM_FLASHPAGESIZE:
-        SMoXPROG::XPRGParam.FlashPageSize = (uint16_t(XPRG_Body[2]) << 8) | XPRG_Body[3];
-        break;
-    default:
-        XPRG_Body[1] = XPRG_ERR_FAILED;
-        return 2;
+    case XPRG_PARAM_FLPAGESIZE: {
+        if (SMoCommand::gSize != 5) break;
+        const uint16_t size = ReadBE16(XPRG_Body+2);
+        if (size < 2 || size > 512 || (size & (size-1))) break;
+        if (param == XPRG_PARAM_EEPPAGESIZE) SMoXPROG::XPRGParam.EEPageSize = size;
+        else SMoXPROG::XPRGParam.FlashPageSize = size;
+        return XPRG_ERR_OK;
     }
-    XPRG_Body[1] = XPRG_ERR_OK;
-    return 2;
+    }
+    return XPRG_ERR_ILLEGAL_PARAM;
 }
 
-void
-SMoXPROG::XPROG()
+static uint8_t SetParam()
 {
-    uint8_t XPROGCommand = SMoCommand::gSize >= 2 ? XPRG_Body[0] : 0;
-    if (!ValidRequest(XPROGCommand)) {
-        XPRG_Body[1] = XPRG_ERR_FAILED;
-        SMoCommand::SendResponse(XPROGCommand, 3);
-        return;
+    if (SMoCommand::gSize < 3) return XPRG_ERR_ILLEGAL_PARAM;
+    const uint8_t param = XPRG_Body[1];
+    if (sState == XprogState::Active) {
+        if (sMode == XPRG_MODE_PDI) return SetPDIParam(param);
+        if (sMode == XPRG_MODE_UPDI) {
+            if (SMoCommand::gSize != 5) return XPRG_ERR_ILLEGAL_PARAM;
+            return SMoUPDI::SetParam(param, ReadBE16(XPRG_Body+2));
+        }
+        if (SMoCommand::gSize != 4 || XPRG_Body[2] >= 64) return XPRG_ERR_ILLEGAL_PARAM;
+        if (param == XPRG_PARAM_NVMCMD_REG) SMoXPROG::XPRGParam.NVMCMD = XPRG_Body[2];
+        else if (param == XPRG_PARAM_NVMCSR_REG) SMoXPROG::XPRGParam.NVMCSR = XPRG_Body[2];
+        else return XPRG_ERR_ILLEGAL_PARAM;
+        return XPRG_ERR_OK;
+    }
+    if (sState != XprogState::Selected) return XPRG_ERR_ILLEGAL_PARAM;
+    if (sMode == XPRG_MODE_UPDI && param == SMO_XPRG_PARAM_HVUPDI_SIGNATURE) {
+        if (SMoCommand::gSize != 6 || sResetMode != SMO_XPRG_RESET_HV ||
+            !SMoUPDIHV::Available() || !SMoUPDIHV::ApprovedSignature(XPRG_Body+2))
+            return XPRG_ERR_ILLEGAL_PARAM;
+        sHVTargetSelected = true;
+        sConfiguredAt = millis();
+        return XPRG_ERR_OK;
+    }
+    if (SMoCommand::gSize != 4) return XPRG_ERR_ILLEGAL_PARAM;
+
+    const uint8_t value = XPRG_Body[2];
+    if (sMode == XPRG_MODE_UPDI && param == XPRG_PARAM_CHIP_ERASE_TO_ENTER) {
+        if (value > 1 || (value && (!SMoUPDI::Available() || sResetMode != SMO_XPRG_RESET_LV)))
+            return XPRG_ERR_ILLEGAL_PARAM;
+        sEraseToEnter = value != 0;
+        sConfiguredAt = millis();
+        return XPRG_ERR_OK;
     }
 
-    if (XPROGCommand != XPRG_CMD_ENTER_PROGMODE && XPROGCommand != XPRG_CMD_SET_PARAM &&
-        !sActive) {
-        XPRG_Body[1] = XPROGCommand == XPRG_CMD_LEAVE_PROGMODE ? XPRG_ERR_OK : XPRG_ERR_FAILED;
-        SMoCommand::SendResponse(XPROGCommand, 3);
-        return;
+    if ((sMode == XPRG_MODE_TPI && param == SMO_XPRG_PARAM_TPI_RESET) ||
+        (sMode == XPRG_MODE_UPDI && param == XPRG_PARAM_12V_UPDI_ACTIVATION)) {
+        if (value > SMO_XPRG_RESET_HV || (sResetMode != kUnselected && value != sResetMode))
+            return XPRG_ERR_ILLEGAL_PARAM;
+        sResetMode = value;
+        sConfiguredAt = millis();
+        return XPRG_ERR_OK;
     }
-    if (XPROGCommand == XPRG_CMD_ENTER_PROGMODE && sActive)
-        Release();
-    uint16_t answerlen;
-    switch (SelectedProtocol) {
-    case XPRG_MODE_TPI:
-        switch (XPROGCommand) {
-        case XPRG_CMD_ENTER_PROGMODE:
-            answerlen = SMoTPI::EnterProgmode();
-            break;
-        case XPRG_CMD_LEAVE_PROGMODE:
-            answerlen = SMoTPI::LeaveProgmode();
-            break;
-        case XPRG_CMD_ERASE:
-            answerlen = SMoTPI::Erase();
-            break;
-        case XPRG_CMD_WRITE_MEM:
-            answerlen = SMoTPI::WriteMem();
-            break;
-        case XPRG_CMD_READ_MEM:
-            answerlen = SMoTPI::ReadMem();
-            break;
-        case XPRG_CMD_CRC:
-            answerlen = SMoTPI::CRC();
-            break;
-        case XPRG_CMD_SET_PARAM:
-            answerlen = SetParam();
-            break;
-        default:
-            SMoCommand::SendResponse(STATUS_CMD_FAILED);
+    return XPRG_ERR_ILLEGAL_PARAM;
+}
+
+static void Respond(uint8_t command, uint8_t status)
+{
+    XPRG_Body[1] = status;
+    SMoCommand::SendResponse(command, 3);
+}
+
+static void FinishUPDI(uint8_t command, uint8_t status, uint16_t dataLength = 0)
+{
+    if (status != XPRG_ERR_OK) {
+        SMoUPDI::Release();
+        SMoXPROG::ResetSession();
+        dataLength = 0;
+    } else {
+        sConfiguredAt = millis();
+    }
+    XPRG_Body[1] = status;
+    SMoCommand::SendResponse(command, dataLength+3);
+}
+
+static void UPDIRequest(uint8_t command)
+{
+    uint8_t status = XPRG_ERR_ILLEGAL_PARAM;
+    uint16_t count = 0;
+    switch (command) {
+    case XPRG_CMD_READ_MEM:
+        if (SMoCommand::gSize == 9) {
+            count = ReadBE16(XPRG_Body+6);
+            if (count && count <= 256)
+                status = SMoUPDI::Read(XPRG_Body[1], ReadBE32(XPRG_Body+2), count, XPRG_Body+2);
+        }
+        break;
+    case XPRG_CMD_WRITE_MEM:
+        if (SMoCommand::gSize >= 10) {
+            const uint16_t size = ReadBE16(XPRG_Body+7);
+            if (size && size <= 256 && SMoCommand::gSize == size + 10)
+                status = SMoUPDI::Write(XPRG_Body[1], XPRG_Body[2], ReadBE32(XPRG_Body+3), size, XPRG_Body+9);
+        }
+        break;
+    case XPRG_CMD_ERASE:
+        if (SMoCommand::gSize == 7)
+            status = SMoUPDI::Erase(XPRG_Body[1], ReadBE32(XPRG_Body+2));
+        break;
+    }
+    FinishUPDI(command, status, count);
+}
+
+void SMoXPROG::XPROG()
+{
+    const uint8_t command = SMoCommand::gSize >= 2 ? XPRG_Body[0] : 0;
+    switch (command) {
+    case SMO_XPRG_CMD_GET_CAPABILITIES:
+        if (SMoCommand::gSize == 2 && sState != XprogState::Active) {
+            XPRG_Body[1] = XPRG_ERR_OK;
+            XPRG_Body[2] = 'S';
+            XPRG_Body[3] = 'M';
+            XPRG_Body[4] = SMO_XPRG_CONTRACT_VERSION;
+            XPRG_Body[5] = SMO_XPRG_CAP_PDI;
+            if (SMoTPI::Available()) XPRG_Body[5] |= SMO_XPRG_CAP_TPI_LV | SMO_XPRG_CAP_TPI_HV;
+            if (SMoUPDI::Available()) XPRG_Body[5] |= SMO_XPRG_CAP_UPDI_LV;
+            if (SMoUPDIHV::Available()) XPRG_Body[5] |= SMO_XPRG_CAP_UPDI_HV;
+            SMoCommand::SendResponse(command, 7);
             return;
         }
         break;
-    case XPRG_MODE_PDI:
-        switch (XPROGCommand) {
-        case XPRG_CMD_ENTER_PROGMODE:
-            SMoGeneral::gVoltage = 33; // report 3.3V from now on if queried
-            SMoXPROG::XPRGParam.FlashPageSize = 0; // assume the old method
-            answerlen = SMoPDI::EnterProgmode();
-            break;
-        case XPRG_CMD_LEAVE_PROGMODE:
-            SMoGeneral::gVoltage = 50; // report 5.0V from now on if queried
-            answerlen = SMoPDI::LeaveProgmode();
-            break;
-        case XPRG_CMD_ERASE:
-            answerlen = SMoPDI::Erase();
-            break;
-        case XPRG_CMD_WRITE_MEM:
-            answerlen = SMoPDI::WriteMem();
-            break;
-        case XPRG_CMD_READ_MEM:
-            answerlen = SMoPDI::ReadMem();
-            break;
-        case XPRG_CMD_CRC:
-            answerlen = SMoPDI::CRC();
-            break;
-        case XPRG_CMD_SET_PARAM:
-            answerlen = SetParam();
-            break;
-        default:
-            SMoCommand::SendResponse(STATUS_CMD_FAILED);
+
+    case XPRG_CMD_SET_PARAM: {
+        const uint8_t status = SetParam();
+        if (sState == XprogState::Active && sMode == XPRG_MODE_UPDI) {
+            FinishUPDI(command, status);
             return;
         }
-        break;
-    default:
-        SMoCommand::SendResponse(STATUS_CMD_FAILED);
+        if (status != XPRG_ERR_OK) DiscardConfiguration();
+        Respond(command, status);
         return;
     }
-    if (XPRG_Body[1] != XPRG_ERR_OK) {
-        Release();
-        answerlen = 2;
-    } else if (XPROGCommand == XPRG_CMD_ENTER_PROGMODE) {
-        sActive = true;
-        SMoCommand::gProgrammingMode = CMD_XPROG;
-    } else if (XPROGCommand == XPRG_CMD_LEAVE_PROGMODE) {
-        sActive = false;
-        SMoCommand::gProgrammingMode = 0;
+
+    case XPRG_CMD_ENTER_PROGMODE:
+        if (sState == XprogState::Active) break;
+        if (SMoCommand::gSize != 2 || sState != XprogState::Selected ||
+            (sMode != XPRG_MODE_PDI && sResetMode == kUnselected)) {
+            DiscardConfiguration();
+            Respond(command, XPRG_ERR_ILLEGAL_PARAM);
+            return;
+        }
+        if (sMode == XPRG_MODE_PDI) SMoPDI::EnterProgmode();
+        else if (sMode == XPRG_MODE_TPI) SMoTPI::EnterProgmode(sResetMode);
+        else if (sMode == XPRG_MODE_UPDI) {
+            const bool eraseToEnter = sEraseToEnter;
+            const bool highVoltage = sResetMode == SMO_XPRG_RESET_HV;
+            const bool hvTargetSelected = sHVTargetSelected;
+            sEraseToEnter = false;
+            sHVTargetSelected = false;
+            if (highVoltage && !SMoUPDIHV::Available()) XPRG_Body[1] = XPRG_ERR_FAILED;
+            else if (highVoltage && !hvTargetSelected) XPRG_Body[1] = XPRG_ERR_ILLEGAL_PARAM;
+            else XPRG_Body[1] = SMoUPDI::Enter(eraseToEnter, highVoltage);
+        }
+        else {
+            DiscardConfiguration();
+            Respond(command, XPRG_ERR_FAILED);
+            return;
+        }
+        if (XPRG_Body[1] == XPRG_ERR_OK) {
+            sState = XprogState::Active;
+            if (sMode == XPRG_MODE_UPDI) sConfiguredAt = millis();
+            SMoCommand::gProgrammingMode = CMD_XPROG;
+            SMoGeneral::gVoltage = sMode == XPRG_MODE_PDI ? 33 : 50; // reported only
+        } else {
+            // EnterProgmode already disabled the partially initialized IO.
+            ResetSession();
+        }
+        SMoCommand::SendResponse(command, 3);
+        return;
+
+    case XPRG_CMD_LEAVE_PROGMODE:
+        if (SMoCommand::gSize != 2) break;
+        if (sState != XprogState::Active) XPRG_Body[1] = XPRG_ERR_OK;
+        else if (sMode == XPRG_MODE_TPI) SMoTPI::LeaveProgmode();
+        else if (sMode == XPRG_MODE_UPDI) XPRG_Body[1] = SMoUPDI::Leave();
+        else SMoPDI::LeaveProgmode();
+        ResetSession();
+        SMoCommand::SendResponse(command, 3);
+        return;
+
+    default:
+        if (sState == XprogState::Active && sMode == XPRG_MODE_UPDI) {
+            UPDIRequest(command);
+            return;
+        }
+        if (sState == XprogState::Active && sMode == XPRG_MODE_TPI) {
+            if (!ValidTPIRequest(command)) break;
+            uint16_t length = 2;
+            switch (command) {
+            case XPRG_CMD_ERASE: length = SMoTPI::Erase(); break;
+            case XPRG_CMD_WRITE_MEM: length = SMoTPI::WriteMem(); break;
+            case XPRG_CMD_READ_MEM: length = SMoTPI::ReadMem(); break;
+            }
+            if (XPRG_Body[1] != XPRG_ERR_OK) {
+                SMoTPI::Release();
+                ResetSession();
+                length = 2;
+            }
+            SMoCommand::SendResponse(command, length+1);
+            return;
+        }
+        if (sState != XprogState::Active || !XPRGParam.NVMBase ||
+            !ValidPDIRequest(command) || (command == XPRG_CMD_ERASE && SMoPDI::PagePending()))
+            break;
+        uint16_t length = 2;
+        switch (command) {
+        case XPRG_CMD_ERASE: length = SMoPDI::Erase(); break;
+        case XPRG_CMD_WRITE_MEM: length = SMoPDI::WriteMem(); break;
+        case XPRG_CMD_READ_MEM: length = SMoPDI::ReadMem(); break;
+        case XPRG_CMD_CRC: length = SMoPDI::CRC(); break;
+        }
+        if (XPRG_Body[1] != XPRG_ERR_OK) {
+            SMoPDI::Release();
+            ResetSession();
+            length = 2;
+        }
+        SMoCommand::SendResponse(command, length+1);
+        return;
     }
-    SMoCommand::SendResponse(XPROGCommand, answerlen+1);  
+    DiscardConfiguration();
+    Respond(command, XPRG_ERR_FAILED);
 }
 
-void
-SMoXPROG::XPROG_SetMode()
+void SMoXPROG::XPROG_SetMode()
 {
-    if (SMoCommand::gSize != 2 ||
-        (XPRG_Body[0] != XPRG_MODE_TPI && XPRG_Body[0] != XPRG_MODE_PDI)) {
+    if (sState == XprogState::Active) {
         SMoCommand::SendResponse(STATUS_CMD_FAILED);
         return;
     }
-    uint8_t mode = XPRG_Body[0];
- 
-    if (sActive) Release();
-    SelectedProtocol = mode;
+    DiscardConfiguration();
+    if (SMoCommand::gSize != 2) {
+        SMoCommand::SendResponse(STATUS_CMD_FAILED);
+        return;
+    }
+    const uint8_t mode = XPRG_Body[0];
+    if (mode != XPRG_MODE_PDI && mode != XPRG_MODE_TPI && mode != XPRG_MODE_UPDI) {
+        SMoCommand::SendResponse(STATUS_CMD_FAILED);
+        return;
+    }
+    sMode = mode;
+    sState = XprogState::Selected;
+    sConfiguredAt = millis();
     SMoCommand::SendResponse();
-}
-
-void SMoXPROG::Release()
-{
-    if (SelectedProtocol == XPRG_MODE_PDI) SMoPDI::Release();
-    else SMoTPI::Release();
-    ResetSession();
 }
 
 bool SMoXPROG::HighVoltageActive()
 {
-    return sActive && SelectedProtocol == XPRG_MODE_TPI;
+    return sState == XprogState::Active && sMode == XPRG_MODE_TPI && SMoTPI::HighVoltageActive();
 }
 
 void SMoXPROG::ResetSession()
 {
-    sActive = false;
-    SMoCommand::gProgrammingMode = 0;
+    sState = XprogState::Idle;
+    sMode = sResetMode = kUnselected;
+    sEraseToEnter = false;
+    sHVTargetSelected = false;
+    XPRGParam = kDefaultParams;
+    if (SMoCommand::gProgrammingMode == CMD_XPROG)
+        SMoCommand::gProgrammingMode = 0;
     SMoGeneral::gVoltage = 50;
+}
+
+void SMoXPROG::DiscardConfiguration()
+{
+    if (sState == XprogState::Selected) ResetSession();
+}
+
+void SMoXPROG::OnSignOn()
+{
+    if (sState == XprogState::Active) {
+        // Reconnecting after transport loss must not reuse programming state.
+        if (sMode == XPRG_MODE_TPI) SMoTPI::Release();
+        else if (sMode == XPRG_MODE_UPDI) SMoUPDI::Release();
+        else SMoPDI::Release();
+        ResetSession();
+    } else {
+        DiscardConfiguration();
+    }
+}
+
+void SMoXPROG::PollConfiguration()
+{
+    const bool activeUPDI = sState == XprogState::Active && sMode == XPRG_MODE_UPDI;
+    if ((sState == XprogState::Selected || activeUPDI) &&
+        uint32_t(millis() - sConfiguredAt) >= SMoSession::kIdleTimeout) {
+        if (activeUPDI) SMoUPDI::Release();
+        ResetSession();
+        SMoCommand::ResetParser();
+    }
 }

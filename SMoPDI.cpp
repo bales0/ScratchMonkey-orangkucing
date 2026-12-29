@@ -23,6 +23,8 @@
 #include "SMoSerialFrame.h"
 
 static uint8_t sReceiveError = XPRG_ERR_OK;
+static uint8_t sPendingMemory;
+static uint32_t sNextFragment;
 
 //                                 B0x10pidd x=rw, p=direct, i=postinc, dd=datasize
 #define PDI_CMD_LD                 B00100000
@@ -495,12 +497,25 @@ WaitWhileNVMControllerBusy(void)
     return true;
 }
 
+// Erase only the volatile page buffer, using PDI CMDEX (XMEGA AU manual, section 34).
+static bool PDIClearPageBuffer(uint8_t memory)
+{
+    const uint32_t base = SMoXPROG::XPRGParam.NVMBase;
+    PDIStoreS(PDI_CMD_STS | Addr32_t | Data8_t, base + NVMREG_CMD);
+    PDITransfer(memory == XPRG_MEM_TYPE_EEPROM ? ERASE_EEPROM_BUFFER : ERASE_FLASH_BUFFER);
+    PDIStoreS(PDI_CMD_STS | Addr32_t | Data8_t, base + NVMREG_CTRLA);
+    PDITransfer(_BV(CMDEX));
+    return WaitWhileNVMControllerBusy();
+}
+
 //----------------------------------------------------------------------------------------
 
 uint16_t
 SMoPDI::EnterProgmode()
 {
     sReceiveError = XPRG_ERR_OK;
+    sPendingMemory = 0;
+    sNextFragment = 0;
     PDIEnableTarget();
     /* Direction change guard time to 8 CLK bits */
     PDIStore(PDI_CMD_STCS | REG_CTRL, _BV(GT2));
@@ -520,11 +535,16 @@ EnterProgmodeERROR:
 uint16_t
 SMoPDI::LeaveProgmode()
 {
-    PDIStore(PDI_CMD_STCS | REG_RESET, 0);
-    PDIStore(PDI_CMD_STCS | REG_STATUS, _BV(NVMEN));
-    PDIDisableTarget();
-    XPRG_Body[1] = XPRG_ERR_OK;
-    return 2;    
+    const bool discarded = !sPendingMemory ||
+        (WaitWhileNVMControllerBusy() && PDIClearPageBuffer(sPendingMemory));
+    if (discarded) {
+        PDIStore(PDI_CMD_STCS | REG_RESET, 0);
+        PDIStore(PDI_CMD_STCS | REG_STATUS, _BV(NVMEN));
+    }
+    Release();
+    XPRG_Body[1] = discarded ? XPRG_ERR_OK :
+        sReceiveError == XPRG_ERR_FAILED ? XPRG_ERR_FAILED : XPRG_ERR_TIMEOUT;
+    return 2;
 }
 
 uint16_t
@@ -666,6 +686,12 @@ SMoPDI::WriteMem()
         XPRG_Body[1] = XPRG_ERR_FAILED;
         return 2;
     }
+    const bool commitRequested = mode & _BV(XPRG_MEM_WRITE_WRITE);
+    if (sPendingMemory && (memcode != sPendingMemory || address != sNextFragment ||
+        count > pageSize - (address & (pageSize-1)))) {
+        XPRG_Body[1] = XPRG_ERR_ILLEGAL_PARAM;
+        return 2;
+    }
     if (!WaitWhileNVMControllerBusy())
         goto WriteMemERROR;
     while (count) {
@@ -675,8 +701,10 @@ SMoPDI::WriteMem()
             const uint16_t available = pageSize - (address & (pageSize - 1));
             if (block > available) block = available;
         }
-        // The NVM buffer survives successive WRITE_MEM packets. Do not pad or
-        // commit an intermediate 256-byte fragment of a 512-byte page.
+        // A failed/disconnected earlier session may have left bytes loaded.
+        // Clear only when starting a new page, never between its fragments.
+        if (paged && !sPendingMemory && !PDIClearPageBuffer(memcode))
+            goto WriteMemERROR;
         PDIStoreS(PDI_CMD_STS | Addr32_t | Data8_t, SMoXPROG::XPRGParam.NVMBase + NVMREG_CMD);
         PDITransfer(load);
         PDIStoreS(PDI_CMD_ST | POINTER_REG | Data32_t, address);
@@ -688,13 +716,18 @@ SMoPDI::WriteMem()
             PDIStore(PDI_CMD_ST | POINTER_POST_INC | Data8_t, 0xFF);
         if (!WaitWhileNVMControllerBusy())
             goto WriteMemERROR;
-        if (paged && (mode & _BV(XPRG_MEM_WRITE_WRITE))) {
+        if (paged && commitRequested) {
             PDIStoreS(PDI_CMD_STS | Addr32_t | Data8_t, SMoXPROG::XPRGParam.NVMBase + NVMREG_CMD);
             PDITransfer(commit);
             PDIStoreS(PDI_CMD_STS | Addr32_t | Data8_t, start);
             PDITransfer(0x55);
             if (!WaitWhileNVMControllerBusy())
                 goto WriteMemERROR;
+            sPendingMemory = 0;
+            sNextFragment = 0;
+        } else if (paged) {
+            sPendingMemory = memcode;
+            sNextFragment = address;
         }
     }
     SMoGeneral::gAddress.l = address;
@@ -792,4 +825,11 @@ CRCERROR:
     return 2;
 }
 
-void SMoPDI::Release() { PDIDisableTarget(); }
+bool SMoPDI::PagePending() { return sPendingMemory != 0; }
+
+void SMoPDI::Release()
+{
+    sPendingMemory = 0;
+    sNextFragment = 0;
+    PDIDisableTarget();
+}

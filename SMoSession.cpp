@@ -2,6 +2,7 @@
 #include "SMoCommand.h"
 #include "SMoSafety.h"
 #include "SMoXPROG.h"
+#include "SMoTPI.h"
 
 static uint32_t sLastResponse;
 static bool sArmed;
@@ -22,6 +23,7 @@ void SMoSession::Refresh()
 
 void SMoSession::Poll()
 {
+    SMoXPROG::PollConfiguration();
     if (!HighVoltageActive()) {
         sArmed = false;
         return;
@@ -30,6 +32,9 @@ void SMoSession::Poll()
         return;
     sArmed = false;
 
+    if (SMoXPROG::HighVoltageActive()) {
+        SMoTPI::Release();
+    } else {
 #if SMO_LAYOUT==SMO_LAYOUT_HVPROG2
     // Emergency idle shutdown, separate from the proven normal HVSP LEAVE.
     // T2 HIGH enables the MAX662. T1 HIGH clamps PROGRST to ground, keeping
@@ -44,6 +49,8 @@ void SMoSession::Poll()
 #else
     SMoAbortHV();
 #endif
+    }
     SMoXPROG::ResetSession();
+    SMoCommand::gProgrammingMode = 0;
     SMoCommand::ResetParser(); // discard an incomplete packet from the expired host
 }

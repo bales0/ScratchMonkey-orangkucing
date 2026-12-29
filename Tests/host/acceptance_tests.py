@@ -28,6 +28,11 @@ def main():
         ('public', args.public_avrdude, args.public_config),
         ('fork', args.fork_avrdude, args.fork_config),
     ):
+        # Allow a newly built Windows executable to start and parse its config
+        # before starting the simulator's connection deadline.
+        listing = subprocess.run([str(executable), '-C', str(config), '-c', '?'],
+                                 capture_output=True, timeout=30)
+        assert b'stk500v2' in listing.stdout + listing.stderr
         for profile, protocol, part, signature in (
             ('stk500v2', 'isp', 't13', (0x1e, 0x90, 7)),
             ('scratchmonkey', 'isp', 't13', (0x1e, 0x90, 7)),

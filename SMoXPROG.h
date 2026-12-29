@@ -20,7 +20,9 @@
 namespace SMoXPROG {
     bool HighVoltageActive();
     void ResetSession();
-    void Release();
+    void PollConfiguration();
+    void OnSignOn();
+    void DiscardConfiguration();
     void XPROG();
     void XPROG_SetMode();
     extern struct param_t {
@@ -50,7 +52,21 @@ namespace SMoXPROG {
 #define XPRG_CMD_CRC                        0x06
 #define XPRG_CMD_SET_PARAM                  0x07
 
+// ScratchMonkey extension: read-only [50 80], reply [50 80 00 'S' 'M' 02 caps].
+#define SMO_XPRG_CMD_GET_CAPABILITIES       0x80
+#define SMO_XPRG_CONTRACT_VERSION           2
+#define SMO_XPRG_CAP_PDI                    0x01
+#define SMO_XPRG_CAP_TPI_LV                 0x02
+#define SMO_XPRG_CAP_TPI_HV                 0x04
+#define SMO_XPRG_CAP_UPDI_LV                0x08
+#define SMO_XPRG_CAP_UPDI_HV                0x10
+#define SMO_XPRG_PARAM_TPI_RESET            0x80
+#define SMO_XPRG_PARAM_HVUPDI_SIGNATURE     0x81
+#define SMO_XPRG_RESET_LV                   0
+#define SMO_XPRG_RESET_HV                   1
+
 // Memory types
+#define XPRG_MEM_TYPE_DATA                    0
 #define XPRG_MEM_TYPE_APPL                   1
 #define XPRG_MEM_TYPE_BOOT                   2
 #define XPRG_MEM_TYPE_EEPROM                 3
@@ -58,6 +74,7 @@ namespace SMoXPROG {
 #define XPRG_MEM_TYPE_LOCKBITS               5
 #define XPRG_MEM_TYPE_USERSIG                6
 #define XPRG_MEM_TYPE_FACTORY_CALIBRATION    7
+#define XPRG_MEM_TYPE_SIB                    8
 
 // Erase types
 #define XPRG_ERASE_CHIP                      1
@@ -84,6 +101,9 @@ namespace SMoXPROG {
 #define XPRG_ERR_FAILED                      1
 #define XPRG_ERR_COLLISION                   2
 #define XPRG_ERR_TIMEOUT                     3
+#define XPRG_ERR_ILLEGAL_PARAM               4
+#define XPRG_ERR_LOCKED                      5
+#define XPRG_ERR_CRC                         6
 
 // XPROG parameters of different sizes
 // 4-byte, NVM base address
@@ -95,6 +115,9 @@ namespace SMoXPROG {
 // 1-byte, TPI NVMCSR_REG offset from NVM base
 #define XPRG_PARAM_NVMCSR_REG               0x04
 // 2-byte, Flash page size (Atmel Studio 5.1 or later)
-#define XPRG_PARAM_FLASHPAGESIZE            0x05
+#define XPRG_PARAM_FLPAGESIZE               0x05
+#define XPRG_PARAM_NVMCMD_ADDRX             0x06
+#define XPRG_PARAM_12V_UPDI_ACTIVATION      0x07
+#define XPRG_PARAM_CHIP_ERASE_TO_ENTER      0x08
 
 #endif /* _SMO_XPROG_ */

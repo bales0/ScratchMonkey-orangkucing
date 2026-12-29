@@ -26,25 +26,30 @@
 
 static uint8_t sReceiveError = XPRG_ERR_OK;
 
-//
-// Pin definitions
-//
-enum {
-    TPI_VCC         = SMO_SVCC,        // toggling VCC is optional unless RSTDISBL fuse is programmed
-#if SMO_LAYOUT==SMO_LAYOUT_STANDARD
-    TPI_HVRESET     = 9,               // HV reset is optional.
-    TPI_RESET       = 8,
-#elif SMO_LAYOUT==SMO_LAYOUT_LEONARDO
-    TPI_HVRESET     = 9,               // HV reset is optional.
-    TPI_RESET       = 8,
-#elif SMO_LAYOUT==SMO_LAYOUT_MEGA
-    TPI_HVRESET     = 9,               // HV reset is optional.
-    TPI_RESET       = 8,
-#elif SMO_LAYOUT==SMO_LAYOUT_HVPROG2
-    TPI_HVRESET     = SMO_HVRESET,     // HV reset is optional.
-    TPI_RESET       = SS,
+#if defined(SMO_TPI_SIMULATION) && (defined(__AVR__) || !defined(SMO_HOST_MOCK))
+#error SMO_TPI_SIMULATION requires the native mock Arduino environment
 #endif
-};
+
+static bool sOwnsTarget;
+static bool sSPIActive;
+static bool sHighVoltageActive;
+static bool sHighVoltageUsed;
+
+bool SMoTPI::Available()
+{
+#if defined(SMO_TPI_SIMULATION) && SMO_LAYOUT==SMO_LAYOUT_HVPROG2
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool SMoTPI::HighVoltageActive() { return sHighVoltageActive; }
+
+void SMoTPI::MarkHighVoltageUsed()
+{
+    if (Available()) sHighVoltageUsed = true;
+}
 
 //                                 B0x10pi00 x=rw, p=direct, i=postinc
 #define TPI_CMD_SLD                B00100000
@@ -161,83 +166,72 @@ TPISendIdle(void)
     SPI.transfer(0xFF);
 }
 
-static bool
-TPIEnableTarget(void)
+static bool TPIEnableTarget(bool highVoltage)
 {
-    // enter TPI programming mode
-    
-    // power off target (optional)
-#ifdef SMO_AVCC
-    analogWrite(TPI_VCC, 0);
-#else
-    digitalWrite(TPI_VCC, LOW);
-    pinMode(TPI_VCC, OUTPUT);
-#endif
-    delayMicroseconds(250);
-    // and target RESET = LOW, HVRESET=0V
-    digitalWrite(TPI_RESET, LOW);
-    pinMode(TPI_RESET, OUTPUT);
-    digitalWrite(TPI_HVRESET, HIGH);
-    pinMode(TPI_HVRESET, OUTPUT);
 #if SMO_LAYOUT==SMO_LAYOUT_HVPROG2
-    digitalWrite(SMO_HVENABLE, HIGH);
-    pinMode(SMO_HVENABLE, OUTPUT); // enable 12V
-#endif
+    sOwnsTarget = true;
+    digitalWrite(SMO_HVENABLE, LOW);
+    pinMode(SMO_HVENABLE, OUTPUT);
+    digitalWrite(SMO_HVRESET, HIGH); // T1 on: PROGRST clamped
+    pinMode(SMO_HVRESET, OUTPUT);
 
-    // make sure power is off completely
-#ifdef SMO_AVCC
-    if (!SMoWaitVoltage(false)) {
-        SMoAbortHV();
-        return false;
+    analogWrite(SMO_SVCC, 0);
+    if (!SMoWaitVoltage(false)) return false;
+    // TC7SZ125F is a logic buffer. Use a constant high input for VTG.
+    analogWrite(SMO_SVCC, 255);
+    if (!SMoWaitVoltage(true)) return false;
+
+    if (highVoltage) {
+        SMoTPI::MarkHighVoltageUsed();
+        digitalWrite(SMO_HVENABLE, HIGH);
+        // Model allowance only. Measure MAX662A settling on the real board.
+        delay(10);
+        digitalWrite(SMO_HVRESET, LOW); // release clamp onto the 12 V branch
+        sHighVoltageActive = true;
+    } else {
+        digitalWrite(SMO_HVRESET, LOW); // shutdown branch rises toward VCC
+        delay(128); // ATtiny4/5/9/10 tTOUT; analog RESET threshold still needs measurement
+        digitalWrite(SMO_HVRESET, HIGH); // hold RESET low throughout LV communication
     }
-#else
-    delay(DEFAULTTIMEOUT);
-#endif
-    
-    // power on target
-#ifdef SMO_AVCC
-    analogWrite(TPI_VCC, 255);
-    {
-        if (!SMoWaitVoltage(true)) {
-            SMoAbortHV();
-            return false;
-        }
-    }
-    analogWrite(TPI_VCC, FIVEVOLT);
-#else
-    digitalWrite(TPI_VCC, HIGH);
-#endif
-    // target RESET = minimum 400ns positive pulse
-    // target HVRESET = 12V
-    digitalWrite(TPI_HVRESET, LOW);
-    digitalWrite(TPI_RESET, HIGH); // rising edge of the positive pulse
-    
-    // set control pins
-    pinMode(MOSI, OUTPUT);    // specify the data direction of MOSI and SCK to become SPI master
-    pinMode(SCK, OUTPUT);
+    delayMicroseconds(2); // model guard; qualify at the actual RESET pin
+
+    // PB4 is SPI SS only. Preload idle-high data/clock before making outputs.
+    digitalWrite(SS, HIGH);
+    pinMode(SS, OUTPUT);
+    digitalWrite(MOSI, HIGH);
+    digitalWrite(SCK, HIGH);
+    pinMode(MISO, INPUT);
+    digitalWrite(MISO, LOW);
     SPI.begin();
-    SPI.beginTransaction(SPISettings(2000000, LSBFIRST, SPI_MODE3)); // max clock freq for programming is 2MHz
-
-    digitalWrite(TPI_RESET, LOW); // falling edge of the positive pulse
-    // delay
-    delayMicroseconds(SMoGeneral::gDischargeDelay);
-    SPI.transfer(0xFF); // activate TPI by emitting 16 or more pulses on TPICLK
-    SPI.transfer(0xFF);
+    SPI.beginTransaction(SPISettings(2000000, LSBFIRST, SPI_MODE3));
+    sSPIActive = true;
+    TPISendIdle(); // 16 clocks with TPIDATA high
     return true;
+#else
+    (void)highVoltage;
+    return false;
+#endif
 }
 
-static void
-TPIDisableTarget(void)
+static void TPIDisableTarget()
 {
-    SPI.endTransaction();
-    SPI.end();
-    pinMode(MOSI, INPUT);
-    pinMode(SCK, INPUT);
-    // deassert both direct and high-voltage reset paths
-    digitalWrite(TPI_HVRESET, HIGH);
-    digitalWrite(TPI_RESET, HIGH);
 #if SMO_LAYOUT==SMO_LAYOUT_HVPROG2
-    digitalWrite(SMO_HVENABLE, LOW); // disable 12V
+    if (!sOwnsTarget) return;
+    digitalWrite(SMO_HVENABLE, LOW);
+    digitalWrite(SMO_HVRESET, HIGH); // do not release residual charge on C8
+    sHighVoltageActive = false;
+    if (sSPIActive) {
+        SPI.endTransaction();
+        SPI.end();
+        sSPIActive = false;
+    }
+    const uint8_t pins[] = {MOSI, MISO, SCK, SS};
+    for (uint8_t pin : pins) {
+        pinMode(pin, INPUT);
+        digitalWrite(pin, LOW); // no pull-up into an unpowered target
+    }
+    analogWrite(SMO_SVCC, 0);
+    sOwnsTarget = false;
 #endif
 }
 
@@ -266,11 +260,17 @@ WaitWhileNVMControllerBusy(void)
 //----------------------------------------------------------------------------------------
 
 uint16_t
-SMoTPI::EnterProgmode()
+SMoTPI::EnterProgmode(uint8_t resetMode)
 {
-    /* Enable TPI programming mode with the attached target */
+    // An AVR build advertises no TPI capability pending hardware qualification.
+    // Once HV was used, GPIO alone cannot prove C8 is safe to release in LV.
+    if (!Available() || resetMode > SMO_XPRG_RESET_HV ||
+        (resetMode == SMO_XPRG_RESET_LV && sHighVoltageUsed)) {
+        XPRG_Body[1] = XPRG_ERR_FAILED;
+        return 2;
+    }
     sReceiveError = XPRG_ERR_OK;
-    if (!TPIEnableTarget())
+    if (!TPIEnableTarget(resetMode == SMO_XPRG_RESET_HV))
         return TPITimeout();
     uint8_t identity = 0;
     // Only the non-mutating identity read can be retried transparently.

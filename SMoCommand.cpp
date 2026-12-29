@@ -20,6 +20,7 @@
 #include "SMoCommand.h"
 #include "SMoConfig.h"
 #include "SMoSession.h"
+#include "SMoXPROG.h"
 
 const uint16_t  kHeaderSize         = 5;
 const uint16_t  kMaxBodySize        = 275;  // STK500 hardware limit
@@ -129,7 +130,10 @@ SMoCommand::SendResponse(uint8_t status, uint16_t bodySize)
         case CMD_ENTER_PROGMODE_PP:
         case CMD_ENTER_PROGMODE_HVSP:
         case CMD_ENTER_PROGMODE_HVSP_STK600:
-            if (status == STATUS_CMD_OK) gProgrammingMode = gBody[0];
+            if (status == STATUS_CMD_OK) {
+                SMoXPROG::DiscardConfiguration();
+                gProgrammingMode = gBody[0];
+            }
             break;
         case CMD_LEAVE_PROGMODE_ISP:
         case CMD_LEAVE_PROGMODE_PP:
